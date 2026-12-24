@@ -192,6 +192,11 @@ func (c Config) normalized() (Config, error) {
 	if c.MaxRetryBackoff < c.RetryBackoff {
 		c.MaxRetryBackoff = c.RetryBackoff
 	}
+	if c.secured() {
+		// A record that waits out a login backoff must still be deliverable.
+		c.MaxRetryBackoff = min(c.MaxRetryBackoff, max(c.DeliveryTimeout/2, 1))
+		c.RetryBackoff = min(c.RetryBackoff, c.MaxRetryBackoff)
+	}
 	var err error
 	c.Limits, err = c.Limits.normalized()
 	return c, err

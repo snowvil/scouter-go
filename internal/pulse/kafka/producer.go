@@ -45,6 +45,13 @@ type Producer struct {
 	metaStale   atomic.Bool
 	nextRefresh time.Time
 	backoff     time.Duration
+	// parked holds, per broker and in order, the batches of a secured
+	// connection whose worker queue is full, as routed by parkedMeta. They are
+	// not in the accumulator's ready list, so dispatch does not go through
+	// them again until the broker takes work or the metadata changes.
+	parked     map[int32][]*batch
+	parkedMeta *cluster
+	examined   uint64 // batches dispatch looked at, comparisons included (tests)
 
 	workersMu sync.Mutex
 	workers   map[int32]*worker
@@ -264,7 +271,7 @@ func (p *Producer) shutdown() {
 	for {
 		p.maybeRefreshMetadata()
 		p.dispatch(time.Now(), true)
-		if p.acc.queued() == 0 || p.forceCtx.Err() != nil {
+		if p.acc.queued() == 0 && len(p.parked) == 0 || p.forceCtx.Err() != nil {
 			break
 		}
 		select {
@@ -272,6 +279,10 @@ func (p *Producer) shutdown() {
 		case <-p.forceCtx.Done():
 		}
 	}
+	for _, held := range p.parked {
+		p.acc.requeue(held)
+	}
+	p.parked = nil
 	abandoned := p.acc.abandon()
 	atomic.AddInt64(&p.abandoned, abandoned)
 	p.workersMu.Lock()
@@ -370,12 +381,13 @@ func (p *Producer) fetchMetadata(topics []string) (*cluster, error) {
 			continue
 		}
 		resp, err := conn.fetchMetadata(topics)
-		conn.close()
 		if err != nil {
+			conn.abort()
 			last = err
 			p.report("metadata.fetch", addr, err)
 			continue
 		}
+		conn.close()
 		return p.buildCluster(resp, addr), nil
 	}
 	if last == nil {
@@ -439,10 +451,19 @@ type worker struct {
 // broker workers, at most one batch per topic partition per job and at most
 // MaxRequestBytes per job. Batches without a known leader or whose worker
 // queue is full stay queued. It returns the next time the loop should wake.
+//
+// On secured connections a broker that refuses logins takes one job per
+// backoff step, so its backlog can grow to DeliveryTimeout. Such batches are
+// parked, and only as many jobs are planned as the worker queue has room for.
+// A plain connection keeps the original grouping.
 func (p *Producer) dispatch(now time.Time, final bool) time.Time {
 	flush := final || p.flush.Swap(false)
 	ready, next := p.acc.collect(now, p.cfg.Linger, flush)
-	if len(ready) == 0 {
+	secured := p.cfg.secured()
+	if len(p.parked) > 0 {
+		ready = append(p.unpark(now), ready...)
+	}
+	if len(ready) == 0 && len(p.parked) == 0 {
 		return next
 	}
 	var keep []*batch
@@ -450,13 +471,19 @@ func (p *Producer) dispatch(now time.Time, final bool) time.Time {
 		w    *worker
 		addr string
 		jobs []*job
+		// secured only: room is how many jobs the worker queue takes (this
+		// goroutine is its only sender, so it cannot shrink meanwhile); from
+		// is the first job a partition's next batch may join, which keeps the
+		// partition in order.
+		room int
+		from map[topicPartition]int
 	}
 	plans := make(map[int32]*plan)
 	var order []int32
 	for _, b := range ready {
+		p.examined++
 		if now.Sub(b.created) >= p.cfg.DeliveryTimeout {
-			p.report("produce.expired", "", fmt.Errorf("%s/%d: %w", b.tp.topic, b.tp.partition, ErrDeliveryTimeout))
-			p.complete(b, ErrDeliveryTimeout)
+			p.expire(b)
 			continue
 		}
 		node, addr, ok := p.meta.leader(b.tp)
@@ -468,19 +495,32 @@ func (p *Producer) dispatch(now time.Time, final bool) time.Time {
 		pl := plans[node]
 		if pl == nil {
 			pl = &plan{w: p.workerFor(node), addr: addr}
+			if secured {
+				pl.from = make(map[topicPartition]int)
+				if len(p.parked[node]) == 0 { // else older batches go first
+					pl.room = cap(pl.w.jobs) - len(pl.w.jobs)
+				}
+			}
 			plans[node] = pl
 			order = append(order, node)
 		}
-		placed := false
-		for _, j := range pl.jobs {
-			if j.fits(b, p.cfg.MaxRequestBytes) {
-				j.batches = append(j.batches, b)
-				placed = true
+		at := pl.from[b.tp]
+		for ; at < len(pl.jobs); at++ {
+			p.examined += uint64(len(pl.jobs[at].batches))
+			if pl.jobs[at].fits(b, p.cfg.MaxRequestBytes) {
 				break
 			}
 		}
-		if !placed {
+		switch {
+		case at < len(pl.jobs):
+			pl.jobs[at].batches = append(pl.jobs[at].batches, b)
+		case secured && at >= pl.room:
+			p.park(node, b)
+		default:
 			pl.jobs = append(pl.jobs, &job{addr: addr, batches: []*batch{b}})
+		}
+		if secured {
+			pl.from[b.tp] = at + 1
 		}
 	}
 	for _, node := range order {
@@ -489,12 +529,55 @@ func (p *Producer) dispatch(now time.Time, final bool) time.Time {
 	}
 	if len(keep) > 0 {
 		p.acc.requeue(keep)
+	}
+	if len(keep) > 0 || len(p.parked) > 0 {
 		retry := now.Add(p.cfg.RetryBackoff)
 		if next.IsZero() || retry.Before(next) {
 			next = retry
 		}
 	}
 	return next
+}
+
+func (p *Producer) expire(b *batch) {
+	p.report("produce.expired", "", fmt.Errorf("%s/%d: %w", b.tp.topic, b.tp.partition, ErrDeliveryTimeout))
+	p.complete(b, ErrDeliveryTimeout)
+}
+
+func (p *Producer) park(node int32, b *batch) {
+	if p.parked == nil {
+		p.parked = make(map[int32][]*batch)
+	}
+	p.parkedMeta = p.meta
+	p.parked[node] = append(p.parked[node], b)
+}
+
+// unpark returns the parked batches that may go out now: those of a worker
+// with room, or all of them when new metadata may route them elsewhere. Of
+// the others it only fails the expired ones, which are at the front.
+func (p *Producer) unpark(now time.Time) []*batch {
+	var out []*batch
+	for node, held := range p.parked {
+		w := p.workerFor(node)
+		if p.meta != p.parkedMeta || len(w.jobs) < cap(w.jobs) {
+			out = append(out, held...)
+			delete(p.parked, node)
+			continue
+		}
+		n := 0
+		for n < len(held) && now.Sub(held[n].created) >= p.cfg.DeliveryTimeout {
+			p.expire(held[n])
+			n++
+		}
+		p.examined += uint64(n) + 1
+		clear(held[:n])
+		if held = held[n:]; len(held) == 0 {
+			delete(p.parked, node)
+		} else {
+			p.parked[node] = held
+		}
+	}
+	return out
 }
 
 // offerJobs queues jobs without blocking and returns the batches of every job
@@ -543,7 +626,7 @@ func (p *Producer) closeAllConns() {
 	defer p.workersMu.Unlock()
 	for _, w := range p.workers {
 		w.mu.Lock()
-		w.conn.close()
+		w.conn.abort()
 		w.mu.Unlock()
 	}
 }
@@ -599,7 +682,7 @@ func (p *Producer) send(w *worker, j *job) {
 	results, err := conn.produce(j.batches)
 	conn.lastUse = time.Now()
 	if err != nil {
-		conn.close()
+		conn.abort()
 		w.setConn(nil)
 		if w.outlivedBackoff(&p.cfg) {
 			w.backoff = 0 // it worked until now (broker restart): redial at once

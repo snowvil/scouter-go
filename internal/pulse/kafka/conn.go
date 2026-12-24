@@ -19,6 +19,7 @@ import (
 type brokerConn struct {
 	addr               string
 	conn               net.Conn
+	raw                net.Conn // the TCP connection under conn (the same without TLS)
 	cfg                *Config
 	correlation        int32
 	versions           map[int16]versionRange
@@ -52,7 +53,7 @@ func dialBroker(ctx context.Context, cfg *Config, addr string) (*brokerConn, err
 	c, err := openBroker(setup, cfg, addr)
 	if ended := setup.Err(); ended != nil {
 		// Also after a success: the connection may already have been closed.
-		c.close()
+		c.abort()
 		if err == nil {
 			err = ended
 		}
@@ -71,7 +72,7 @@ func openBroker(ctx context.Context, cfg *Config, addr string) (*brokerConn, err
 	if tcp, ok := raw.(*net.TCPConn); ok {
 		_ = tcp.SetNoDelay(true)
 	}
-	c := &brokerConn{addr: addr, conn: raw, cfg: cfg}
+	c := &brokerConn{addr: addr, conn: raw, raw: raw, cfg: cfg}
 	if cfg.secured() {
 		stop := context.AfterFunc(ctx, func() { raw.Close() })
 		defer stop()
@@ -189,6 +190,15 @@ func (c *brokerConn) sessionEnding(now time.Time) bool {
 func (c *brokerConn) close() {
 	if c != nil && c.conn != nil {
 		c.conn.Close()
+	}
+}
+
+// abort closes a failed connection, or one that must not hold up Close. It
+// skips the TLS close_notify, which waits up to 5s for a peer that stopped
+// reading.
+func (c *brokerConn) abort() {
+	if c != nil && c.raw != nil {
+		c.raw.Close()
 	}
 }
 

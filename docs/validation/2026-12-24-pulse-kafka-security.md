@@ -89,6 +89,41 @@ meta topic만 권한이 부족하고 profile topic은 쓸 수 있는 상태다(T
 
 재로그인 시험은 평문의 간격이 그대로인 것도 확인한다(늦은 거절 시험은 SCRAM만). `TestEstablishedConnectionIsRedialledAtOnce`는 오래 쓴 연결이 끊기면 기다리지 않고 다시 맺는지 본다.
 
+## 독립 검토 뒤 추가 수정
+
+`4ed5892`에 대한 두 번째 독립 검토의 지적을 고쳤다. 아래 "수정 뒤"는 그 코드다. 모두 TLS나 SCRAM을 켰을 때만 적용된다(Pulse 설정이 없을 때의 경고 제외).
+
+| 지적 | 수정 | 회귀 시험 |
+|---|---|---|
+| 로그인·접속 거부가 이어지면 밀린 batch를 깰 때마다 모든 job과 다시 비교해 CPU를 한 코어 가까이 썼다 | 큐가 찬 broker의 batch는 job으로 묶지 않고 보류한다 | `TestBlockedBrokerBacklogIsNotRescanned`(비교 횟수) 등 `TestBlockedBroker*` 5개 |
+| 읽지 않는 상대와의 TLS 연결을 닫을 때 close_notify로 최대 5초 멈출 수 있었다 | 오류·강제 종료 때는 TCP를 바로 닫는다 | `TestFailedTLSConnectionClosesAtOnce`(수정 전 5.0초) |
+| produce timeout이 1초 아래면 재로그인 대기가 전송 기한보다 길었다 | 재시도 간격의 상한을 전송 기한의 절반으로 제한한다. 기본값은 그대로다 | `TestSecuredBackoffStaysBelowDeliveryTimeout` |
+| Pulse 설정이 없으면 보안 옵션을 알림 없이 무시했다 | 기동할 때 `WARNING` 한 줄 | `TestPulseSecurityWithoutPulse` |
+| 평문 기본값, DNS 이름의 정상 TLS, SASL 응답 길이 시험이 없었다 | 시험 추가 | `TestPlaintextDefaultsUnchanged`, `TestTLSVerifiesDNSName`, `TestSaslResponseLengths` |
+
+CPU는 record 4000건/s(700B), partition 60개, 9초 동안의 process CPU 시간이다. 가짜 broker와 부하 생성이 포함되고, 다른 작업이 함께 돌던 macOS 개발 장비에서 한 번씩 쟀다.
+
+| 상황 | 평문 `4ed5892` | 평문 수정 뒤 | SCRAM `4ed5892` | SCRAM 수정 뒤 |
+|---|---:|---:|---:|---:|
+| broker 2대 중 1대 거부(평문은 접속 거부) | 1.35초 | 1.36초 | 8.93초 | 1.77초 |
+| 1대뿐인 broker가 내려감 | 0.95초 | 0.91초 | 7.64초 | 0.49초 |
+| 처음부터 비밀번호가 틀림 | - | - | 1.59초 | 1.83초 |
+| 정상 | - | - | - | 1.03초 |
+
+처음부터 비밀번호가 틀리면 leader를 모르는 상태라 보류 경로를 타지 않는다. 비용이 작아 바꾸지 않았다.
+
+평문에서는 한 요청에 들어가지 않는 큰 batch 뒤의 작은 batch가 같은 partition에서 먼저 나갈 수 있다. 구현 전부터 있던 동작이라 바꾸지 않았고, TLS나 SCRAM을 켠 경우에는 `TestBlockedBrokerKeepsOrderAroundLargeBatches`가 순서를 확인한다.
+
+실제 Kafka 4.0.0에서 수정 뒤 다시 확인한 결과(위와 같은 조건):
+
+| 시나리오 | 결과 |
+|---|---|
+| `bytes` | 6개 조합 모두 300건 도착, bytes와 순서 일치 |
+| `plain`(acks=0) | 보냄 2552 = 소비 2552. metadata 갱신 2회, 전송 연결 1회로 이전과 같음 |
+| `both`(acks=0) | 보냄 2552 = 소비 2552 |
+| `wrong_password` | 전송 0, 소비 0, 2552건 모두 `Failed`. 로그인 간격 0.42초에서 약 1.3초 |
+| `broker_restart`(TLS+SCRAM, acks=1) | listener가 열린 뒤 0.57초에 전송 재개. 멈춘 동안의 record 5324건 `Failed`, 회복 뒤 실패 0. 보냄 3596 = 소비 3596. 멈춘 시간이 실행마다 달라 `Failed` 수는 위 표와 비교할 수 없다 |
+
 ## 표준 검증
 
 최종 코드에서 `SCOUTER_SOURCE`에 고정 Scouter 원본을 지정하고 순서대로 실행했다(`GOMAXPROCS=2`).
@@ -100,6 +135,8 @@ meta topic만 권한이 부족하고 profile topic은 쓸 수 있는 상태다(T
 | `go test -count=1 ./...` | 한 번의 실행으로 모든 package PASS |
 | `make public-check` | PASS. 로컬 deny list가 없어 일반 규칙만 검사했다 |
 
+"독립 검토 뒤 추가 수정"의 코드에서도 같은 명령을 다시 실행해 모두 PASS했다. 기존 시험 파일과 golden은 고치지 않았다.
+
 실제 broker 시험(`TestRealBroker*`)은 `go test ./...`에서는 skip된다. 위 `bytes`는 따로 실행한 것이다.
 
 평문 송신 bytes는 구현 전 코드로 기록한 golden과 `TestPlaintextWireUnchanged`가 비교한다. producer를 닫고 연결이 EOF로 끝날 때까지 읽으므로 뒤늦은 요청도 잡는다(종료 직전에 요청을 하나 더 보내는 변형에서 실패함을 확인했다). 같은 시험과 golden은 `0b48ea9` 소스에서도 통과한다. golden은 다시 기록하지 않았다.
@@ -107,7 +144,7 @@ meta topic만 권한이 부족하고 profile topic은 쓸 수 있는 상태다(T
 ## 실행하지 않은 것
 
 - 운영 Kafka, broker가 여러 대인 실제 cluster(가짜 broker 두 대로만 확인), Kafka 4.0.0 이외 버전의 실제 broker. 이전 버전의 평문 경로는 golden의 pre-2.4 사례로만 확인했다.
-- 시스템 신뢰 저장소로 검증되는 공개 CA 인증서와 DNS 이름으로 접속하는 정상 경로.
+- 시스템 신뢰 저장소로 검증되는 공개 CA 인증서. DNS 이름으로 접속하는 정상 경로는 가짜 broker로만 확인했다.
 - 실제 broker에서 평문 연결의 권한 거부와 재시작.
-- Linux, 장시간 부하, TLS·SCRAM의 CPU 비용.
+- Linux, 장시간 부하, 정상 상태에서 TLS 암호화의 CPU 비용.
 - `make race` 전체, `make fuzz`, Java oracle과 실제 Agent 상호운용. 이번 변경은 Pulse Kafka 송신과 설정 읽기에 한정된다.
