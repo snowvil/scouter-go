@@ -18,6 +18,16 @@ import (
 // line is visible to other users and Clients can read scouter.conf.
 const pulsePasswordEnv = "SCOUTER_PULSE_KAFKA_SASL_PASSWORD"
 
+// confLookupEnv is the environment scouter.conf may refer to (${name} and the
+// missing-key fallback). It hides the password: a Client that may write
+// scouter.conf could otherwise read it back through a listed setting.
+func confLookupEnv(name string) (string, bool) {
+	if name == pulsePasswordEnv {
+		return "", false
+	}
+	return os.LookupEnv(name)
+}
+
 const maxPasswordFileBytes = 4 << 10
 
 // pulseSecurityFlags are the opt-in TLS and SCRAM-SHA-512 options of the

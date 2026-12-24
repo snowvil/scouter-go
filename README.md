@@ -18,7 +18,7 @@ Scouter Server(Java/Scala)를 단일 Go 실행 파일로 대체하는 프로젝�
 - **저장**: Java 파일 DB와 같은 형식(XLog·profile·counter·text·object·summary·alert·KV·visitor·tag, GZipStore 압축 포함). Java가 쓴 DB를 Go가 읽고 Go가 쓴 DB를 Java가 읽는 양방향 검증을 했습니다([저장 계약](docs/compatibility/storage-contract.md)).
 - **조회**: 계정 파일 모드에서 원본 Client handler 229개 전체를 등록합니다(READ 184, 상태 변경·관리 45). 단일 계정 모드에서는 계정 파일 관리 명령을 등록하지 않습니다. JVM에 의존하는 READ 5개는 JVM 실행 대신 정적 descriptor·load message·goroutine 정보로 답합니다([관리 명령](docs/compatibility/management-commands.md)).
 - **부가 기능**: 계정 파일·LDAP 로그인, `scouter.conf` 3초 리로드, HTTP servlet(`/counter`·`/register`·`/telegraf`)과 Telegraf 수집, scouter.webapp REST API(`/scouter/*`), GeoIP, Kubernetes pod 순번, CPU 초과 자동 thread dump, SqlTables, Java 형식 server/request log, `-console` 콘솔, `<pid>.scouter` 종료 파일.
-- **Pulse**: 원본 plugin의 topic·key·header·JSON·filter 계약(Java golden 124/124), 표준 라이브러리 Kafka producer(lz4 기본). 애플리케이션 이름 필터 3종의 기본값만 원본과 다릅니다(아래 [운영 동작 차이](#운영-동작-차이)). 계약은 [Pulse 계약](docs/compatibility/pulse-contract.md)에 있습니다.
+- **Pulse**: 원본 plugin의 topic·key·header·JSON·filter 계약(Java golden 124/124), 표준 라이브러리 Kafka producer(lz4 기본). Kafka 연결의 TLS와 SCRAM-SHA-512 인증은 선택 기능이며 기본은 꺼져 있습니다([사용법](docs/compatibility/runtime.md#pulse-kafka-tls와-scram)). 애플리케이션 이름 필터 3종의 기본값만 원본과 다릅니다(아래 [운영 동작 차이](#운영-동작-차이)). 계약은 [Pulse 계약](docs/compatibility/pulse-contract.md)에 있습니다.
 - **이관 도구**: `scouter-db`의 inspect·migrate(증분 `--precopy`/`--finish` 포함)·verify·rollback([이관 계약](docs/compatibility/migration.md)).
 - **운영 안전장치**: 연결·queue·cache·Client 응답·Agent relay·HTTP 요청에 상한과 포화 계수, `/health` JSON, 주기 stats 줄, 종료 상한(`--shutdown-timeout`), crash 뒤 checkpoint 복구. 상한이 없는 곳(Pulse worker 변환 메모리, store close 시간 등)은 [runtime 계약](docs/compatibility/runtime.md)과 각 `CONTRACT.md`에 적었습니다.
 

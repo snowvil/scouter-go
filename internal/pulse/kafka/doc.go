@@ -25,6 +25,14 @@
 //     (lz4.go): 64KiB independent blocks, no block/content checksum, header
 //     checksum from xxHash32; a block that does not shrink is stored raw.
 //     gzip, snappy and zstd are rejected by ParseCompression/Config.
+//   - Optional, off by default (Config.TLS, Config.SCRAM): TLS 1.2+ with chain
+//     and host name verification, and SASL/SCRAM-SHA-512 through SaslHandshake
+//     v1 and SaslAuthenticate v0..v2 (Kafka 1.0+). They apply to every broker
+//     connection, a failure never falls back to an unprotected one, and a
+//     session lifetime set by the broker is honoured by reconnecting at 85% of
+//     it. Without them the bytes sent are unchanged
+//     (TestPlaintextWireUnchanged). SCRAM-SHA-256, client certificates and
+//     OAuth are not implemented.
 //
 // Intended differences from the Java plugin's KafkaProducer, none of which
 // changes the record bytes a consumer observes:

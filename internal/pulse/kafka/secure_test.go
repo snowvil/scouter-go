@@ -598,3 +598,109 @@ func TestSecurityConfigValidation(t *testing.T) {
 		}
 	}
 }
+
+// loginPacing runs body against a plain and a SCRAM broker. A login is
+// expensive for both sides, so only secured connections slow down; a plain
+// producer must keep the cadence it had before the options existed.
+func loginPacing(t *testing.T, body func(t *testing.T, secured bool, view *clusterView, b *secureBroker, cfg Config)) {
+	for _, secured := range []bool{false, true} {
+		t.Run(fmt.Sprintf("secured=%v", secured), func(t *testing.T) {
+			view := newView()
+			b := &secureBroker{version: 2}
+			if secured {
+				b.account = testAccount()
+			}
+			startSecureBroker(t, view, 1, b)
+			view.setLeader("meta", 0, 1)
+			cfg := testConfig(view, nil)
+			cfg.Linger = time.Millisecond
+			cfg.RetryBackoff, cfg.MaxRetryBackoff = 20*time.Millisecond, 200*time.Millisecond
+			if secured {
+				cfg.SCRAM = testAccount()
+			}
+			body(t, secured, view, b, cfg)
+		})
+	}
+}
+
+// A broker answers an unauthorized acks=0 produce by closing the connection,
+// so every login succeeds and every connection breaks right after it.
+func TestConnectionClosedAfterLoginIsRedialledWithBackoff(t *testing.T) {
+	loginPacing(t, func(t *testing.T, secured bool, _ *clusterView, b *secureBroker, cfg Config) {
+		b.mu.Lock()
+		b.produceError = func(string, int32, int32) int16 { // called with b.mu held
+			for c := range b.conns {
+				c.Close()
+			}
+			return 29
+		}
+		b.mu.Unlock()
+		p := mustProducer(t, cfg)
+		for end := time.Now().Add(2 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+			enqueue(t, p, Record{Topic: "meta", Partition: 0, Value: []byte("a")})
+		}
+		dials, accepted := p.Stats().Reconnects, b.accepted.Load()
+		t.Logf("%d produce dials, %d connections in 2s", dials, accepted)
+		// 2s at 200ms plus the first steps; metadata follows each failure.
+		if secured && (dials < 3 || dials > 20 || accepted > 45) {
+			t.Fatalf("%d produce dials, %d connections", dials, accepted)
+		}
+		if !secured && dials < 40 {
+			t.Fatalf("a plain producer slowed down: %d dials", dials)
+		}
+	})
+}
+
+// A topic without a leader (missing, or not authorized) keeps the metadata
+// stale: its refreshes slow down, the other topics are not affected.
+func TestTopicWithoutLeaderSlowsMetadataRefresh(t *testing.T) {
+	loginPacing(t, func(t *testing.T, secured bool, view *clusterView, b *secureBroker, cfg Config) {
+		cfg.DeliveryTimeout = 300 * time.Millisecond
+		p := mustProducer(t, cfg)
+		n := 0
+		for end := time.Now().Add(2 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+			enqueue(t, p, Record{Topic: "meta", Partition: 0, Value: []byte("a")})
+			enqueue(t, p, Record{Topic: "denied", Partition: 0, Value: []byte("b")})
+			n++
+		}
+		refreshes := p.Stats().MetadataRefreshes
+		t.Logf("%d refreshes in 2s", refreshes)
+		if secured && (refreshes < 3 || refreshes > 20) || !secured && refreshes < 40 {
+			t.Fatalf("%d refreshes", refreshes)
+		}
+		flush(t, p)
+		waitRecords(t, b.fakeBroker, n)
+		if s := p.Stats(); s.MetadataFailures != 0 || s.SentRecords != uint64(n) || s.Failed != uint64(n) || s.Reconnects != 1 {
+			t.Fatalf("stats %+v, %d records per topic", s, n)
+		}
+		view.setLeader("denied", 0, 1)
+		waitUntil(t, 5*time.Second, "delivery once the topic has a leader", func() bool {
+			enqueue(t, p, Record{Topic: "denied", Partition: 0, Value: []byte("b")})
+			time.Sleep(10 * time.Millisecond)
+			return len(b.records()) > n
+		})
+	})
+}
+
+// A connection that worked for longer than the backoff and then broke (broker
+// restart) is replaced at once.
+func TestEstablishedConnectionIsRedialledAtOnce(t *testing.T) {
+	loginPacing(t, func(t *testing.T, _ bool, _ *clusterView, b *secureBroker, cfg Config) {
+		cfg.RetryBackoff, cfg.MaxRetryBackoff = time.Second, time.Second
+		p := mustProducer(t, cfg)
+		send := func() { enqueue(t, p, Record{Topic: "meta", Partition: 0, Value: []byte("a")}) }
+		send()
+		waitRecords(t, b.fakeBroker, 1)
+		time.Sleep(1100 * time.Millisecond)
+		b.closeConns()
+		started := time.Now()
+		waitUntil(t, 5*time.Second, "delivery after the reconnect", func() bool {
+			send()
+			time.Sleep(5 * time.Millisecond)
+			return len(b.records()) > 1
+		})
+		if d := time.Since(started); d > 700*time.Millisecond {
+			t.Fatalf("reconnected after %v", d)
+		}
+	})
+}

@@ -325,7 +325,7 @@ func openConf(path string, explicit bool, telegrafPath string, pinned map[string
 		}
 		log.Printf("config: %s not found; using flags and defaults", path)
 	}
-	return config.Open(path, config.Options{RestartKeys: pulse.JavaKeys(), TelegrafPath: telegrafPath, Pinned: pinned, OnChange: onChange})
+	return config.Open(path, config.Options{Lookup: confLookupEnv, RestartKeys: pulse.JavaKeys(), TelegrafPath: telegrafPath, Pinned: pinned, OnChange: onChange})
 }
 
 // flagKeys maps the flags that set a Configure key one to one. An explicit

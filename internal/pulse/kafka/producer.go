@@ -75,6 +75,20 @@ func (c *cluster) leader(tp topicPartition) (int32, string, bool) {
 	return node, addr, ok
 }
 
+// leadsAll reports whether every topic has a partition with a known leader.
+func (c *cluster) leadsAll(topics []string) bool {
+	led := make(map[string]struct{}, len(c.topics))
+	for tp := range c.leaders {
+		led[tp.topic] = struct{}{}
+	}
+	for _, t := range topics {
+		if _, ok := led[t]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // NewProducer validates cfg and starts the coordinator. It does not contact a
 // broker: metadata is fetched lazily so a down cluster never blocks startup.
 func NewProducer(cfg Config) (*Producer, error) {
@@ -312,9 +326,16 @@ func (p *Producer) maybeRefreshMetadata() {
 	}
 	p.meta = meta
 	p.metaStale.Store(false)
+	atomic.AddUint64(&p.refreshes, 1)
+	if p.cfg.secured() && !meta.leadsAll(topics) {
+		// The topic keeps the view stale (missing, or no permission for it) and
+		// every refresh is another login: slow down as after a failure.
+		p.nextRefresh = now.Add(p.backoff)
+		p.backoff = min(p.backoff*2, p.cfg.MaxRetryBackoff)
+		return
+	}
 	p.backoff = p.cfg.RetryBackoff
 	p.nextRefresh = now.Add(p.cfg.RetryBackoff)
-	atomic.AddUint64(&p.refreshes, 1)
 }
 
 // fetchMetadata tries the last known brokers first, then bootstrap addresses.
@@ -413,10 +434,11 @@ type worker struct {
 	jobs chan *job
 	mu   sync.Mutex
 	conn *brokerConn
-	// backoff and retryAt pace redials of a secured connection; owned by the
-	// worker goroutine.
-	backoff time.Duration
-	retryAt time.Time
+	// connected (when conn was established), backoff and retryAt pace redials of
+	// a secured connection; owned by the worker goroutine.
+	connected time.Time
+	backoff   time.Duration
+	retryAt   time.Time
 }
 
 // dispatch seals due batches, fails expired ones and hands the rest to
@@ -557,29 +579,39 @@ func (p *Producer) send(w *worker, j *job) {
 	conn := w.conn
 	w.mu.Unlock()
 	if conn != nil && (conn.addr != j.addr || (p.cfg.IdleReconnect > 0 && !conn.lastUse.IsZero() && time.Since(conn.lastUse) > p.cfg.IdleReconnect) || conn.sessionEnding(time.Now())) {
+		// Closed by choice, not by a failure: the redial does not wait.
 		conn.close()
 		conn = nil
 		w.setConn(nil)
+		if w.outlivedBackoff(&p.cfg) {
+			w.backoff = 0
+		}
 	}
 	if conn == nil {
 		var err error
 		p.waitRedial(w)
 		atomic.AddUint64(&p.reconnects, 1)
 		conn, err = dialBroker(p.forceCtx, &p.cfg, j.addr)
-		w.paceRedial(&p.cfg, err)
 		if err != nil {
+			w.delayRedial(&p.cfg)
 			p.metaStale.Store(true)
 			p.report("produce.connect", j.addr, err)
 			p.failJob(j, err)
 			return
 		}
 		w.setConn(conn)
+		w.connected = time.Now()
 	}
 	results, err := conn.produce(j.batches)
 	conn.lastUse = time.Now()
 	if err != nil {
 		conn.close()
 		w.setConn(nil)
+		if w.outlivedBackoff(&p.cfg) {
+			w.backoff = 0 // it worked until now (broker restart): redial at once
+		} else {
+			w.delayRedial(&p.cfg)
+		}
 		p.metaStale.Store(true)
 		p.report("produce.request", j.addr, err)
 		p.failJob(j, err)
@@ -620,9 +652,9 @@ func (p *Producer) send(w *worker, j *job) {
 	}
 }
 
-// waitRedial holds the worker until its backoff after a failed secured dial
-// has passed. Without it every batch (one per linger) would start another TLS
-// handshake or login with the same refused credentials. Only this broker's
+// waitRedial holds the worker until its backoff after a failed secured dial or
+// a secured connection that broke early has passed. Without it every batch (one
+// per linger) could start another TLS handshake and login. Only this broker's
 // jobs wait; further batches stay in the accumulator under DeliveryTimeout and
 // BufferBytes, as they do while metadata is unavailable.
 func (p *Producer) waitRedial(w *worker) {
@@ -638,12 +670,18 @@ func (p *Producer) waitRedial(w *worker) {
 	}
 }
 
-// paceRedial applies the metadata backoff steps (RetryBackoff doubling to
-// MaxRetryBackoff) to dials of secured connections. A plain connection keeps
-// dialling per job.
-func (w *worker) paceRedial(cfg *Config, err error) {
-	if err == nil || !cfg.secured() {
-		w.backoff, w.retryAt = 0, time.Time{}
+// outlivedBackoff reports whether the connection that just ended had lasted at
+// least MaxRetryBackoff. A successful login alone proves nothing: with acks=0
+// a broker answers a refused topic write by closing the connection.
+func (w *worker) outlivedBackoff(cfg *Config) bool {
+	return time.Since(w.connected) >= cfg.MaxRetryBackoff
+}
+
+// delayRedial applies the metadata backoff steps (RetryBackoff doubling to
+// MaxRetryBackoff) to the next dial of a secured connection. A plain
+// connection keeps dialling per job.
+func (w *worker) delayRedial(cfg *Config) {
+	if !cfg.secured() {
 		return
 	}
 	w.backoff = min(max(w.backoff*2, cfg.RetryBackoff), cfg.MaxRetryBackoff)

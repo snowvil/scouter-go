@@ -166,3 +166,26 @@ func TestPulseSecurityStartup(t *testing.T) {
 		})
 	}
 }
+
+// scouter.conf values may refer to the environment, and a Client that is
+// allowed to edit the file can list them: the password must not be reachable,
+// neither as ${name} nor through the missing-key fallback.
+func TestConfCannotReadPulsePassword(t *testing.T) {
+	t.Setenv(pulsePasswordEnv, testKafkaPassword)
+	t.Setenv("SCOUTER_TEST_CONF_ENV", "visible")
+	reference := "${" + pulsePasswordEnv + "}"
+	path := writeTestFile(t, "server_id="+reference+"\nlog_dir=${SCOUTER_TEST_CONF_ENV}\n")
+	s, err := openConf(path, true, "", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := s.Current().Value("server_id"); v != reference {
+		t.Errorf("server_id %q", v)
+	}
+	if v, ok := s.Current().Get(pulsePasswordEnv); ok {
+		t.Errorf("password reachable as a key: %q", v)
+	}
+	if v, _ := s.Current().Value("log_dir"); v != "visible" {
+		t.Errorf("another variable is no longer replaced: %q", v)
+	}
+}

@@ -33,6 +33,7 @@ JDK `Properties.load(InputStream)`의 LineReader/load0/loadConvert와 같다: �
 - **원본 결함(oracle 확인)**: 원본은 overload 선택 결함으로 `${이름}`이 이름별 값으로 치환되지 않으며, 정의된 이름과 정의되지 않은 이름의 결과가 같다. 닫는 `}`가 없으면 그 지점부터 버리고 값 앞뒤 공백은 제거한다. 실행 근거: 고정 commit(작업 트리 clean)의 `scouter.common/src/main/java`를 `-sourcepath`로 **수정 없이** 컴파일하고 `ConfigValueUtil.replaceSysProp`를 직접 호출(Zulu 8). 이름별 치환이라는 의도와 다르므로 재현하지 않고 원본 결함으로 분리했다. (`docs/compatibility/management-commands.md` §3.1의 "미정의 변수 → `STRING@hash`"는 `getText(Map)`을 직접 호출한 경우이며 Configure 경로와 다르다.)
 - **Go 결정**: 값은 Java `String.trim`(≤ `' '` 바이트 제거) 후 `${name}`을 `Options.Lookup`(기본 `os.LookupEnv`)으로 개별 치환한다. 이름은 trim, 닫는 `}`가 없으면 그 지점부터 버림(ParamText 토큰화와 동일), **정의되지 않은 이름은 `${name}` 문자 그대로 유지**. System properties는 Go에 없다.
 - **환경변수 fallback(원본 유지)**: 파일에 없는 키는 같은 이름의 환경변수 값을 trim해 사용한다(Java가 env를 Properties에 섞기 때문). 예: 파일에 `server_id`가 없고 env `server_id=x`면 `x`. 환경변수 변경은 감시하지 않는다.
+- **예외**: 서버는 `SCOUTER_PULSE_KAFKA_SASL_PASSWORD`를 `Options.Lookup`에서 숨긴다(`cmd/scouter-go`의 `confLookupEnv`). 치환하면 설정 권한이 있는 Client가 `LIST_CONFIGURE_SERVER`로 비밀번호를 읽을 수 있기 때문이다.
 
 ## 4. 키 표와 값 읽기
 

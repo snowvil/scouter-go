@@ -35,6 +35,21 @@ Kafka producer(`internal/pulse/kafka`)와 server flag/stat 연결은 이 패키�
 
 검증(2026-10-15): fake broker 버전 행렬(Metadata 1..13 × Produce 3/5/7/8/9/10/12, unknown tagged field 주입, 구형 broker의 ApiVersions v3 거절→v0 재시도), 경계·fuzz(`FuzzLZ4RoundTrip`, `FuzzMetadataResponse` v1..13, `FuzzProduceResponse` v3..12, `FuzzApiVersionsResponse` v0/v3, `FuzzSkipTags`), Java oracle(`TestJavaLZ4Oracle`: kafka-clients 4.0.0 `MemoryRecords`+`ensureValid`가 Go lz4/none batch 5종과 LZ4 frame 11종을 동일하게 해제, 역방향으로 Java frame·lz4 batch를 Go 테스트 decoder가 해제, lz4-java XXH32 벡터 일치, 빈 입력·5 byte 입력 frame은 byte 단위 동일), 실제 Kafka 4.0.0 KRaft broker(협상 ApiVersions v3/Metadata v13/Produce v12, non-flexible 강제 시 v0/v8/v8; 7개 시나리오 각 96 record 소비 일치, broker segment의 batch codec lz4 35·none 1).
 
+### TLS와 SCRAM-SHA-512 (Go 전용, 기본 꺼짐)
+
+옵션과 운영 동작은 [runtime](../../docs/compatibility/runtime.md#pulse-kafka-tls와-scram)이 정본이다. 구현 계약은 다음과 같다.
+
+| 항목 | 계약 |
+|---|---|
+| 꺼짐(`kafka.Config.TLS=false`, `SCRAM=nil`) | 평문 TCP, SASL 요청 없음, 기존과 같은 요청 순서·바이트. `TestPlaintextWireUnchanged`의 golden은 이 기능 이전 코드에서 기록했으며 다시 기록하지 않는다 |
+| 연결 순서 | TCP → TLS handshake(켠 경우) → ApiVersions → SaslHandshake v1 → SaslAuthenticate v0..2 두 번(켠 경우) → Metadata 또는 Produce. metadata 연결과 broker별 전송 연결 모두에 적용 |
+| TLS | 1.2 이상. 체인과 접속 주소의 호스트 이름 검증. `RootCAs`는 시스템 신뢰 저장소를 대체. 검증을 끄는 설정 없음 |
+| SCRAM | 서버 nonce가 client nonce를 이어받는지, 반복 횟수가 4096 이상 1,000,000 이하인지, 서버 서명이 맞는지 확인하고 하나라도 어긋나면 연결을 버린다. 이름과 비밀번호는 SASLprep 없이 UTF-8 그대로 쓴다 |
+| 시간 상한 | TCP와 TLS handshake는 `DialTimeout`, 연결 준비 전체는 `DialTimeout + RequestTimeout`. `Close` 강제 종료가 중단시킨다 |
+| 실패 | 평문·무인증으로 재시도하지 않는다. TLS나 SCRAM을 켠 경우에만 다음 간격을 적용한다. 전송 연결: 준비 실패 또는 `MaxRetryBackoff`를 못 넘긴 연결의 Produce 실패마다 `RetryBackoff`에서 `MaxRetryBackoff`까지 두 배씩 늘린다. 로그인 성공만으로는 초기화하지 않고, `MaxRetryBackoff` 이상 유지된 연결이 끝나면 초기화해 바로 다시 연결한다. session lifetime·`IdleReconnect`·주소 변경으로 직접 닫은 경우는 기다리지 않는다. metadata: 조회에 성공해도 leader가 하나도 없는 요청 topic이 있으면 실패 때와 같은 단계로 늘리고(`MetadataFailures`는 올리지 않음), 모두 있으면 초기화한다 |
+| session lifetime | 받은 값의 85%가 지나면 다음 전송 전에 새로 연결한다. 같은 연결에서 재인증하지 않는다 |
+| 미지원 | SCRAM-SHA-256, mTLS, OAuth, SaslHandshake v0(Kafka 1.0 미만) |
+
 ## Java golden 대조 결과
 
 `TestJavaGoldenRecords`는 `testdata/pulse-golden.json`(124 case, 고정 plugin 원본, Scouter 2.20.0, Jackson 2.15.2, Asia/Seoul)을 config profile별로 `sequence` 순서대로 하나의 Dispatcher에 재생한다(Java의 static filtered-txid map·TextCache 공유를 재현). 결과 **124/124 PASS**: sent 98건은 topic/partition/key/header 순서·bytes/JSON bytes/profile step bytes·mainValue·additionalValueList까지 일치, filtered 20건은 같은 단계, exception 6건은 Go에서 미전송(추출 실패 filtered 또는 worker error)으로 일치. 파일 부재 시 `t.Skip("golden not generated")`. golden은 비공개 plugin 원본에서 생성한 고정 자료이고 생성 도구는 이 저장소에 없다(재생성은 비공개 저장소에서만 가능). 위 세 application 이름 필터는 Go 기본값이 비어 있으므로(아래 "의도된 차이") golden 생성 시 모든 profile의 `scouter.conf`에 중립 이름(`excluded-app`, `gateway-app|/|3`, `gateway-app,plain-app-a,plain-app-b,plain-app-c`)을 명시하고, Go test는 metadata에 기록된 같은 conf를 `ParseJavaConfig`에 넣는다.
