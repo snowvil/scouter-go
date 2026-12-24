@@ -2,6 +2,7 @@ package kafka
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -25,6 +26,7 @@ type brokerConn struct {
 	produceVersion     int16
 	metadataVersion    int16
 	lastUse            time.Time
+	renewAt            time.Time // zero: the broker set no session lifetime
 	writer             *batchWriter
 }
 
@@ -35,7 +37,31 @@ type brokerConn struct {
 // version). A broker that does not know v3 answers UNSUPPORTED_VERSION in the
 // v0 layout; the request is then repeated as v0 on the same connection, like
 // the Java NetworkClient does.
+//
+// With Config.TLS the handshake comes first, within DialTimeout. With
+// Config.SCRAM the SASL exchange follows the version negotiation. A failure of
+// either fails the dial: nothing is ever retried without them.
 func dialBroker(ctx context.Context, cfg *Config, addr string) (*brokerConn, error) {
+	if !cfg.secured() {
+		return openBroker(ctx, cfg, addr)
+	}
+	// The extra round trips share one bound, so a slow or silent broker holds
+	// the coordinator and Close no longer than on a plain connection.
+	setup, cancel := context.WithTimeout(ctx, cfg.DialTimeout+cfg.RequestTimeout)
+	defer cancel()
+	c, err := openBroker(setup, cfg, addr)
+	if ended := setup.Err(); ended != nil {
+		// Also after a success: the connection may already have been closed.
+		c.close()
+		if err == nil {
+			err = ended
+		}
+		return nil, fmt.Errorf("connection setup did not finish: %w", err)
+	}
+	return c, err
+}
+
+func openBroker(ctx context.Context, cfg *Config, addr string) (*brokerConn, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, cfg.DialTimeout)
 	defer cancel()
 	raw, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
@@ -46,6 +72,16 @@ func dialBroker(ctx context.Context, cfg *Config, addr string) (*brokerConn, err
 		_ = tcp.SetNoDelay(true)
 	}
 	c := &brokerConn{addr: addr, conn: raw, cfg: cfg}
+	if cfg.secured() {
+		stop := context.AfterFunc(ctx, func() { raw.Close() })
+		defer stop()
+	}
+	if cfg.TLS {
+		if c.conn, err = startTLS(dialCtx, cfg, raw, addr); err != nil {
+			raw.Close()
+			return nil, fmt.Errorf("tls %s: %w", addr, err)
+		}
+	}
 	for _, v := range []int16{supportedVersions[apiApiVersions].max, 0} {
 		c.apiVersionsVersion = v
 		var body []byte
@@ -71,8 +107,83 @@ func dialBroker(ctx context.Context, cfg *Config, addr string) (*brokerConn, err
 		raw.Close()
 		return nil, fmt.Errorf("%s: %w", addr, err)
 	}
+	if cfg.SCRAM != nil {
+		if err = c.authenticate(); err != nil {
+			raw.Close()
+			return nil, fmt.Errorf("sasl %s: %w", addr, err)
+		}
+	}
 	c.writer = newBatchWriter(cfg.Compression)
 	return c, nil
+}
+
+func startTLS(ctx context.Context, cfg *Config, raw net.Conn, addr string) (net.Conn, error) {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	conn := tls.Client(raw, &tls.Config{ServerName: host, RootCAs: cfg.RootCAs, MinVersion: tls.VersionTLS12})
+	return conn, conn.HandshakeContext(ctx)
+}
+
+// authenticate runs SaslHandshake and the two SaslAuthenticate rounds of
+// SCRAM-SHA-512 on a connection that has negotiated its versions.
+func (c *brokerConn) authenticate() error {
+	handshake, err := negotiate(c.versions, apiSaslHandshake)
+	if err != nil {
+		return err
+	}
+	version, err := negotiate(c.versions, apiSaslAuthenticate)
+	if err != nil {
+		return err
+	}
+	body, err := c.exchange(apiSaslHandshake, handshake, func(e *encoder) { encodeSaslHandshakeRequest(e, scramMechanism) }, true)
+	if err != nil {
+		return err
+	}
+	if err = parseSaslHandshakeResponse(body, c.cfg.Limits); err != nil {
+		return fmt.Errorf("%w: %s: %w", ErrAuthentication, scramMechanism, err)
+	}
+	send := func(token []byte) ([]byte, time.Duration, error) {
+		body, err := c.exchange(apiSaslAuthenticate, version, func(e *encoder) { encodeSaslAuthenticateRequest(e, version, token) }, true)
+		if err != nil {
+			return nil, 0, err
+		}
+		reply, lifetime, err := parseSaslAuthenticateResponse(version, body, c.cfg.Limits)
+		if err != nil {
+			return nil, 0, fmt.Errorf("%w: %w", ErrAuthentication, err)
+		}
+		return reply, lifetime, nil
+	}
+	scram := newScramClient(*c.cfg.SCRAM)
+	challenge, _, err := send(scram.first())
+	if err != nil {
+		return err
+	}
+	final, err := scram.final(challenge)
+	if err != nil {
+		return err
+	}
+	started := time.Now()
+	outcome, lifetime, err := send(final)
+	if err != nil {
+		return err
+	}
+	if err = scram.verify(outcome); err != nil {
+		return err
+	}
+	if lifetime > 0 {
+		// The broker drops the connection at the first request after the
+		// lifetime (KIP-368). Like the Java client, renew at 85% of it.
+		c.renewAt = started.Add(lifetime / 20 * 17)
+	}
+	return nil
+}
+
+// sessionEnding reports that the broker is about to stop accepting requests
+// on this connection, so the next one needs a new connection.
+func (c *brokerConn) sessionEnding(now time.Time) bool {
+	return !c.renewAt.IsZero() && !now.Before(c.renewAt)
 }
 
 func (c *brokerConn) close() {

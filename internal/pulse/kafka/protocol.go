@@ -3,13 +3,16 @@ package kafka
 import (
 	"fmt"
 	"math"
+	"time"
 )
 
 // Kafka protocol API keys used by the producer.
 const (
-	apiProduce     int16 = 0
-	apiMetadata    int16 = 3
-	apiApiVersions int16 = 18
+	apiProduce          int16 = 0
+	apiMetadata         int16 = 3
+	apiSaslHandshake    int16 = 17
+	apiApiVersions      int16 = 18
+	apiSaslAuthenticate int16 = 36
 )
 
 type versionRange struct{ min, max int16 }
@@ -19,11 +22,16 @@ func (r versionRange) contains(v int16) bool { return v >= r.min && v <= r.max }
 // supportedVersions is what this implementation speaks. The field layouts are
 // those of kafka-clients 4.0.0 (the Pulse plugin's client, see
 // docs/compatibility/baseline.json): Produce 3..12, Metadata 1..13 and
-// ApiVersions 0 and 3 (v1/v2 are never sent).
+// ApiVersions 0 and 3 (v1/v2 are never sent). The SASL apis are negotiated and
+// sent only with Config.SCRAM; SaslHandshake 0 (raw tokens without
+// SaslAuthenticate, brokers before 1.0) is not supported.
 var supportedVersions = map[int16]versionRange{
 	apiProduce:     {3, 12},
 	apiMetadata:    {1, 13},
 	apiApiVersions: {0, 3},
+
+	apiSaslHandshake:    {1, 1},
+	apiSaslAuthenticate: {0, 2},
 }
 
 // flexibleFrom is the first flexible version (KIP-482: request header v2,
@@ -32,6 +40,8 @@ var flexibleFrom = map[int16]int16{
 	apiProduce:     9,
 	apiMetadata:    9,
 	apiApiVersions: 3,
+
+	apiSaslAuthenticate: 2,
 }
 
 func isFlexible(key, version int16) bool {
@@ -87,9 +97,12 @@ var errorNames = map[int16]string{
 	29: "TOPIC_AUTHORIZATION_FAILED",
 	31: "CLUSTER_AUTHORIZATION_FAILED",
 	32: "INVALID_TIMESTAMP",
+	33: "UNSUPPORTED_SASL_MECHANISM",
+	34: "ILLEGAL_SASL_STATE",
 	35: "UNSUPPORTED_VERSION",
 	42: "INVALID_REQUEST",
 	43: "UNSUPPORTED_FOR_MESSAGE_FORMAT",
+	58: "SASL_AUTHENTICATION_FAILED",
 	73: "KAFKA_STORAGE_ERROR",
 	76: "UNSUPPORTED_COMPRESSION_TYPE",
 	87: "INVALID_RECORD",
@@ -695,4 +708,96 @@ func parseProduceResponse(version int16, body []byte, limits Limits) ([]partitio
 		return nil, err
 	}
 	return out, d.done()
+}
+
+// SaslHandshake request v1 is the mechanism name; the response is error_code
+// int16 and the broker's enabled mechanisms [string].
+func encodeSaslHandshakeRequest(e *encoder, mechanism string) { e.str(mechanism) }
+
+func parseSaslHandshakeResponse(body []byte, limits Limits) error {
+	d := &decoder{buf: body, limits: limits}
+	code, err := d.int16()
+	if err != nil {
+		return err
+	}
+	n, err := d.count(2, limits.MaxAPIKeys)
+	if err != nil {
+		return err
+	}
+	for range n {
+		if _, err = d.str(); err != nil {
+			return err
+		}
+	}
+	if err = d.done(); err != nil {
+		return err
+	}
+	if code != 0 {
+		return Error{Code: code}
+	}
+	return nil
+}
+
+// SaslAuthenticate request v0..v2 is auth_bytes (compact and tagged in v2).
+func encodeSaslAuthenticateRequest(e *encoder, version int16, token []byte) {
+	if isFlexible(apiSaslAuthenticate, version) {
+		e.compactBytes(token)
+		e.emptyTags()
+		return
+	}
+	e.nullableBytes(token)
+}
+
+// parseSaslAuthenticateResponse handles response versions 0..2:
+//
+//	error_code int16, error_message nullable string, auth_bytes bytes,
+//	session_lifetime_ms int64 (v1+), tags (v2)
+func parseSaslAuthenticateResponse(version int16, body []byte, limits Limits) (token []byte, lifetime time.Duration, err error) {
+	flex := isFlexible(apiSaslAuthenticate, version)
+	d := &decoder{buf: body, limits: limits}
+	code, err := d.int16()
+	if err != nil {
+		return nil, 0, err
+	}
+	message, _, err := d.nullableStrF(flex)
+	if err != nil {
+		return nil, 0, err
+	}
+	var size int
+	if flex {
+		if size, _, err = d.compactLen(); err != nil {
+			return nil, 0, err
+		}
+	} else {
+		n, err := d.int32()
+		if err != nil {
+			return nil, 0, err
+		}
+		size = int(n)
+	}
+	if err = d.need(size); err != nil {
+		return nil, 0, err
+	}
+	token = d.buf[d.off : d.off+size]
+	d.off += size
+	if version >= 1 {
+		ms, err := d.int64()
+		if err != nil {
+			return nil, 0, err
+		}
+		if ms < 0 {
+			return nil, 0, fmt.Errorf("%w: session lifetime %d", ErrMalformed, ms)
+		}
+		lifetime = time.Duration(min(ms, math.MaxInt64/int64(time.Millisecond))) * time.Millisecond
+	}
+	if err = d.tagsF(flex); err != nil {
+		return nil, 0, err
+	}
+	if err = d.done(); err != nil {
+		return nil, 0, err
+	}
+	if code != 0 {
+		return nil, 0, fmt.Errorf("%w: %s", Error{Code: code}, message)
+	}
+	return token, lifetime, nil
 }

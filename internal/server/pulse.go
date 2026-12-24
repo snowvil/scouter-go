@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +28,16 @@ type PulseConfig struct {
 	Values                                  map[string]string
 	Acks                                    int16
 	MaxXLogQueueBytes, MaxProfileQueueBytes int64
+	// Security is Go-only; nil keeps the plugin's plain TCP connections.
+	Security *PulseSecurity
+}
+
+// PulseSecurity turns on TLS and/or SASL/SCRAM-SHA-512 for the Kafka
+// connections (kafka.Config TLS, RootCAs, SCRAM).
+type PulseSecurity struct {
+	TLS     bool
+	RootCAs *x509.CertPool
+	SCRAM   *kafka.SCRAM
 }
 
 // ReadPulseProperties parses a Java properties subset (key=value or key:value,
@@ -79,6 +90,10 @@ type pulseStream struct {
 
 // newPulseSink is replaced by tests to observe records without a broker.
 var newPulseSink = func(cfg pulse.Config, acks int16, report func(kafka.ErrorEvent)) (pulse.Sink, *kafka.Producer, error) {
+	return newKafkaSink(cfg, acks, PulseSecurity{}, report)
+}
+
+func newKafkaSink(cfg pulse.Config, acks int16, security PulseSecurity, report func(kafka.ErrorEvent)) (pulse.Sink, *kafka.Producer, error) {
 	servers := strings.Split(cfg.KafkaServers, ",")
 	bootstrap := servers[:0]
 	for _, s := range servers {
@@ -90,7 +105,8 @@ var newPulseSink = func(cfg pulse.Config, acks int16, report func(kafka.ErrorEve
 		return nil, nil, fmt.Errorf("%s is empty", pulse.KeyKafkaServers)
 	}
 	timeout := time.Duration(cfg.ProduceTimeoutMillis) * time.Millisecond
-	p, err := kafka.NewProducer(kafka.Config{Bootstrap: bootstrap, ClientID: "scouter-go-pulse", Acks: acks, RequestTimeout: timeout, DeliveryTimeout: timeout + 100*time.Millisecond, OnError: report})
+	p, err := kafka.NewProducer(kafka.Config{Bootstrap: bootstrap, ClientID: "scouter-go-pulse", Acks: acks, RequestTimeout: timeout, DeliveryTimeout: timeout + 100*time.Millisecond, OnError: report,
+		TLS: security.TLS, RootCAs: security.RootCAs, SCRAM: security.SCRAM})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -138,7 +154,11 @@ func (r *Runtime) openPulseStrict(cfg *PulseConfig, lookup pulse.TextLookup, loc
 			s.dropped.Add(1)
 		}
 	}
-	s.sink, s.producer, err = newPulseSink(conf, cfg.Acks, report)
+	if cfg.Security == nil {
+		s.sink, s.producer, err = newPulseSink(conf, cfg.Acks, report)
+	} else {
+		s.sink, s.producer, err = newKafkaSink(conf, cfg.Acks, *cfg.Security, report)
+	}
 	if err != nil {
 		return err
 	}
@@ -152,6 +172,12 @@ func (r *Runtime) openPulseStrict(cfg *PulseConfig, lookup pulse.TextLookup, loc
 	}
 	r.pulse = s
 	log.Printf("pulse enabled: topics %s/%s partitions %d workers %d queue %d acks %d", conf.XLogMetaTopic, conf.XLogProfileTopic, conf.TopicPartitionCount, conf.DispatchWorkerCount, conf.DispatchQueueCapacity, cfg.Acks)
+	if sec := cfg.Security; sec != nil {
+		log.Printf("pulse kafka security: tls=%t scram-sha-512=%t", sec.TLS, sec.SCRAM != nil)
+		if sec.SCRAM != nil && !sec.TLS {
+			log.Print("WARNING: pulse: Kafka SCRAM is on without TLS: records are sent unencrypted and the login can be captured for offline password guessing; use --pulse-kafka-tls outside a trusted network")
+		}
+	}
 	for _, w := range pulseAppFilterWarnings(cfg.Values, conf.EnableSpringURIFilter) {
 		log.Print(w)
 	}

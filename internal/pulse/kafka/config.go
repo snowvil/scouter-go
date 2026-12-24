@@ -1,6 +1,7 @@
 package kafka
 
 import (
+	"crypto/x509"
 	"fmt"
 	"math"
 	"time"
@@ -84,7 +85,20 @@ type Config struct {
 	JobQueue int
 	Limits   Limits
 	OnError  ErrorHandler
+	// TLS encrypts every broker connection (TLS 1.2 or later) and verifies the
+	// certificate chain and the host name of the address being dialled; there
+	// is no way to skip that. RootCAs replaces the system trust store, nil
+	// keeps it.
+	TLS     bool
+	RootCAs *x509.CertPool
+	// SCRAM authenticates every broker connection with SCRAM-SHA-512; nil
+	// sends no SASL request at all. It is independent of TLS.
+	SCRAM *SCRAM
 }
+
+// secured reports whether connections need a handshake beyond TCP. Everything
+// that differs from the plain producer is conditional on it.
+func (c *Config) secured() bool { return c.TLS || c.SCRAM != nil }
 
 func (c Config) normalized() (Config, error) {
 	if len(c.Bootstrap) == 0 {
@@ -100,6 +114,12 @@ func (c Config) normalized() (Config, error) {
 	}
 	if len(c.ClientID) > math.MaxInt16 {
 		return c, fmt.Errorf("%w: ClientID too long", ErrInvalidConfig)
+	}
+	if c.RootCAs != nil && !c.TLS {
+		return c, fmt.Errorf("%w: RootCAs without TLS", ErrInvalidConfig)
+	}
+	if c.SCRAM != nil && (c.SCRAM.Username == "" || c.SCRAM.Password == "") {
+		return c, fmt.Errorf("%w: SCRAM needs a user name and a password", ErrInvalidConfig)
 	}
 	switch c.Acks {
 	case 0, 1, -1:

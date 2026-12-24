@@ -413,6 +413,10 @@ type worker struct {
 	jobs chan *job
 	mu   sync.Mutex
 	conn *brokerConn
+	// backoff and retryAt pace redials of a secured connection; owned by the
+	// worker goroutine.
+	backoff time.Duration
+	retryAt time.Time
 }
 
 // dispatch seals due batches, fails expired ones and hands the rest to
@@ -552,15 +556,17 @@ func (p *Producer) send(w *worker, j *job) {
 	w.mu.Lock()
 	conn := w.conn
 	w.mu.Unlock()
-	if conn != nil && (conn.addr != j.addr || (p.cfg.IdleReconnect > 0 && !conn.lastUse.IsZero() && time.Since(conn.lastUse) > p.cfg.IdleReconnect)) {
+	if conn != nil && (conn.addr != j.addr || (p.cfg.IdleReconnect > 0 && !conn.lastUse.IsZero() && time.Since(conn.lastUse) > p.cfg.IdleReconnect) || conn.sessionEnding(time.Now())) {
 		conn.close()
 		conn = nil
 		w.setConn(nil)
 	}
 	if conn == nil {
 		var err error
+		p.waitRedial(w)
 		atomic.AddUint64(&p.reconnects, 1)
 		conn, err = dialBroker(p.forceCtx, &p.cfg, j.addr)
+		w.paceRedial(&p.cfg, err)
 		if err != nil {
 			p.metaStale.Store(true)
 			p.report("produce.connect", j.addr, err)
@@ -612,6 +618,36 @@ func (p *Producer) send(w *worker, j *job) {
 		}
 		p.complete(b, nil)
 	}
+}
+
+// waitRedial holds the worker until its backoff after a failed secured dial
+// has passed. Without it every batch (one per linger) would start another TLS
+// handshake or login with the same refused credentials. Only this broker's
+// jobs wait; further batches stay in the accumulator under DeliveryTimeout and
+// BufferBytes, as they do while metadata is unavailable.
+func (p *Producer) waitRedial(w *worker) {
+	wait := time.Until(w.retryAt)
+	if w.retryAt.IsZero() || wait <= 0 {
+		return
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-p.forceCtx.Done():
+	}
+}
+
+// paceRedial applies the metadata backoff steps (RetryBackoff doubling to
+// MaxRetryBackoff) to dials of secured connections. A plain connection keeps
+// dialling per job.
+func (w *worker) paceRedial(cfg *Config, err error) {
+	if err == nil || !cfg.secured() {
+		w.backoff, w.retryAt = 0, time.Time{}
+		return
+	}
+	w.backoff = min(max(w.backoff*2, cfg.RetryBackoff), cfg.MaxRetryBackoff)
+	w.retryAt = time.Now().Add(w.backoff)
 }
 
 func (p *Producer) failJob(j *job, err error) {
