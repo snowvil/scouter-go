@@ -45,6 +45,14 @@ func testCAFile(t *testing.T) string {
 func TestPulseSecurityFlags(t *testing.T) {
 	ca, password := testCAFile(t), writeTestFile(t, testKafkaPassword+"\n")
 	missing := filepath.Join(t.TempDir(), "missing")
+	good, err := os.ReadFile(ca)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The second block of a bundle: not a certificate, and not even base64.
+	notDER := writeTestFile(t, string(good)+string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("junk")})))
+	notBase64 := writeTestFile(t, string(good)+"-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n")
+	cut := writeTestFile(t, string(good)+strings.Split(string(good), "-----END")[0])
 	env := func(v string) *string { return &v }
 	for _, tc := range []struct {
 		name string
@@ -62,6 +70,9 @@ func TestPulseSecurityFlags(t *testing.T) {
 		{"CA without tls", []string{"--pulse-kafka-tls-ca-file", ca}, nil, "needs --pulse-kafka-tls"},
 		{"missing CA", []string{"--pulse-kafka-tls", "--pulse-kafka-tls-ca-file", missing}, nil, "--pulse-kafka-tls-ca-file: open"},
 		{"CA not PEM", []string{"--pulse-kafka-tls", "--pulse-kafka-tls-ca-file", password}, nil, "no PEM certificate"},
+		{"bundle with a broken certificate", []string{"--pulse-kafka-tls", "--pulse-kafka-tls-ca-file", notDER}, nil, "--pulse-kafka-tls-ca-file: "},
+		{"bundle with a broken PEM block", []string{"--pulse-kafka-tls", "--pulse-kafka-tls-ca-file", notBase64}, nil, "--pulse-kafka-tls-ca-file: "},
+		{"bundle cut off in the second certificate", []string{"--pulse-kafka-tls", "--pulse-kafka-tls-ca-file", cut}, nil, "only 1 of 2 certificates"},
 		{"empty CA", []string{"--pulse-kafka-tls", "--pulse-kafka-tls-ca-file="}, nil, "must not be empty"},
 		{"user only", []string{"--pulse-kafka-sasl-username", "u"}, nil, "needs a password"},
 		{"empty user", []string{"--pulse-kafka-sasl-username="}, nil, "must not be empty"},
@@ -122,6 +133,9 @@ func TestPulseSecurityFlags(t *testing.T) {
 func TestPulseSecurityStartup(t *testing.T) {
 	password := writeTestFile(t, testKafkaPassword)
 	conf := writeTestFile(t, "ext_plugin_pulse_enable=true\next_plugin_pulse_kafka_servers=127.0.0.1:1\n")
+	off := writeTestFile(t, "ext_plugin_pulse_enable=false\next_plugin_pulse_kafka_servers=127.0.0.1:1\n")
+	invalid := writeTestFile(t, "ext_plugin_pulse_enable=true\next_plugin_pulse_kafka_servers=127.0.0.1:1\nplugin_pulse_kafka_topic_partition_count=-5\n")
+	missing := filepath.Join(t.TempDir(), "missing")
 	for _, tc := range []struct {
 		name          string
 		args, env     []string
@@ -132,6 +146,8 @@ func TestPulseSecurityStartup(t *testing.T) {
 		{"scram without tls", []string{"--pulse-kafka-sasl-username", "u", "--pulse-kafka-sasl-password-file", password}, nil, false, "WARNING: pulse: Kafka SCRAM is on without TLS", ""},
 		{"scram with tls", []string{"--pulse-kafka-tls", "--pulse-kafka-sasl-username", "u"}, []string{pulsePasswordEnv + "=" + testKafkaPassword}, false, "pulse kafka security: tls=true scram-sha-512=true", "SCRAM is on without TLS"},
 		{"no password", []string{"--pulse-kafka-sasl-username", "u"}, nil, true, "needs a password", "pulse enabled:"},
+		{"pulse off with missing files", []string{"-pulse-conf", off, "--pulse-kafka-tls", "--pulse-kafka-tls-ca-file", missing, "--pulse-kafka-sasl-username", "u", "--pulse-kafka-sasl-password-file", missing}, nil, false, "stream disabled", "pulse enabled:"},
+		{"invalid pulse settings with missing files", []string{"-pulse-conf", invalid, "--pulse-kafka-tls", "--pulse-kafka-tls-ca-file", missing}, nil, false, "pulse disabled:", "pulse enabled:"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

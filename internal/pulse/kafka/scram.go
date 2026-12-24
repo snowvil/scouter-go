@@ -21,9 +21,11 @@ const (
 	scramMechanism = "SCRAM-SHA-512"
 	// scramMinIterations is Kafka's own minimum (ScramMechanism); a lower
 	// count would make a captured exchange cheaper to brute-force.
-	// scramMaxIterations bounds the CPU a broker can make the client spend.
+	// scramMaxIterations and scramMaxChallenge bound the CPU and memory spent on
+	// a challenge: the server has not proved anything yet at that point.
 	scramMinIterations = 4096
-	scramMaxIterations = 1_000_000
+	scramMaxIterations = 100_000
+	scramMaxChallenge  = 4 << 10
 	// scramGS2Header is "no channel binding, no authzid", which is all Kafka
 	// supports; scramChannelBinding is its base64 form in the final message.
 	scramGS2Header      = "n,,"
@@ -64,7 +66,10 @@ func (c *scramClient) first() []byte {
 
 // final checks the server's challenge and answers it with the client proof.
 func (c *scramClient) final(serverFirst []byte) ([]byte, error) {
-	fields := strings.Split(string(serverFirst), ",")
+	if len(serverFirst) > scramMaxChallenge {
+		return nil, fmt.Errorf("%w: SCRAM challenge larger than %d bytes", ErrAuthentication, scramMaxChallenge)
+	}
+	fields := strings.SplitN(string(serverFirst), ",", 4)
 	// Exactly r, s, i in this order. RFC 5802 makes a leading m= (mandatory
 	// extension) fatal; Kafka sends no optional extension after i=.
 	if len(fields) != 3 || !strings.HasPrefix(fields[0], "r=") || !strings.HasPrefix(fields[1], "s=") || !strings.HasPrefix(fields[2], "i=") {

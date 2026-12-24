@@ -426,6 +426,26 @@ class Scenarios:
     def denied_write_acks1(self):
         return self.denied("deny-write-1", 1, ("Describe",))
 
+    def few_partitions(self):
+        """topic의 실제 partition(3)이 설정(5)보다 적다. 없는 partition의 record는 Failed이고 나머지는 도착한다."""
+        meta, profile = self.pair("fewpart")
+        s = Server(self.lab, "fewpart", "both", meta, profile, 1, self.tls, self.password, "plugin_pulse_kafka_topic_partition_count=5\n")
+        try:
+            began = time.time()
+            s.replay(10, wait=False)
+            time.sleep(8)
+            live, seconds = s.health()["kafka"], time.time() - began
+            replay = s.replay_result()["exit"]
+            stats = s.stop()
+        finally:
+            kill(s)
+        got = len(self.lab.consume(meta, 0)) + len(self.lab.consume(profile, 0))
+        if got < stats["SentRecords"]:
+            got = len(self.lab.consume(meta, 10000)) + len(self.lab.consume(profile, 10000))
+        return {"replay_exit": replay, "stats": stats, "consumed": got, "worker_logins_per_s": round(live["Reconnects"] / seconds, 1),
+                "metadata_logins_per_s": round(live["MetadataRefreshes"] / seconds, 1), "errors": s.errors(),
+                "ok": replay == 0 and got == stats["SentRecords"] and stats["Failed"] > 0 < stats["SentRecords"] and stats["SentRecords"] + stats["Failed"] == stats["Enqueued"]}
+
     def watch_recovery(self, server, times):
         """listener가 열린 때부터 전송 건수가 처음 늘 때까지."""
         port, sent = self.lab.state["ports"]["both"], server.health()["kafka"]["SentRecords"]
@@ -475,7 +495,7 @@ def kill(server):
 
 
 ALL = ["bytes", "plain", "scram", "tls_only", "both", "reauth0", "reauth1", "wrong_password", "wrong_ca", "wrong_host", "tls_to_plain",
-       "denied_all_acks0", "denied_all_acks1", "denied_write_acks0", "denied_write_acks1", "broker_restart"]
+       "denied_all_acks0", "denied_all_acks1", "denied_write_acks0", "denied_write_acks1", "few_partitions", "broker_restart"]
 
 
 def main():

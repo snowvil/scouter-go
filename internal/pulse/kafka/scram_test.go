@@ -46,7 +46,8 @@ func TestScramRejectsChallenge(t *testing.T) {
 		"foreign nonce":    strings.Replace(vectorServerFirst, "r=rOpr", "r=xOpr", 1),
 		"unextended nonce": "r=" + vectorNonce + ",s=MDEyMzQ1Njc4OWFiY2RlZg==,i=8192",
 		"too few rounds":   strings.Replace(vectorServerFirst, "i=8192", "i=4095", 1),
-		"too many rounds":  strings.Replace(vectorServerFirst, "i=8192", "i=1000001", 1),
+		"too many rounds":  strings.Replace(vectorServerFirst, "i=8192", "i=100001", 1),
+		"over 4 KiB":       "r=" + vectorNonce + "x,s=" + strings.Repeat("MDEy", 1024) + ",i=8192",
 		"round overflow":   strings.Replace(vectorServerFirst, "i=8192", "i=99999999999999999999", 1),
 		"bad salt":         strings.Replace(vectorServerFirst, "s=MDEy", "s=!!!!", 1),
 		"empty salt":       "r=" + vectorNonce + "x,s=,i=8192",
@@ -62,6 +63,14 @@ func TestScramRejectsChallenge(t *testing.T) {
 		if err := c.verify([]byte("v=")); !errors.Is(err, ErrAuthentication) {
 			t.Errorf("%s: an exchange without a challenge verified: %v", name, err)
 		}
+	}
+}
+
+func TestScramAcceptsMostRounds(t *testing.T) {
+	c := vectorClient()
+	c.first()
+	if _, err := c.final([]byte(strings.Replace(vectorServerFirst, "i=8192", "i=100000", 1))); err != nil {
+		t.Fatal(err)
 	}
 }
 

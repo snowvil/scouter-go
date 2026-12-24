@@ -34,6 +34,11 @@ type secureBroker struct {
 	lifetime time.Duration
 	tamper   func(step int, reply string) string // 1 challenge, 2 server final
 	silent   bool                                // accept and never answer
+	refuseIn time.Duration                       // delay before a refusal
+
+	// logins and refusals are the times of accepted connections and of
+	// refusals sent; guarded by fakeBroker.mu.
+	logins, refusals []time.Time
 
 	accepted, authenticated, expired atomic.Int32
 }
@@ -69,6 +74,7 @@ func startSecureBroker(t *testing.T, view *clusterView, node int32, s *secureBro
 				return
 			}
 			s.conns[c] = struct{}{}
+			s.logins = append(s.logins, time.Now())
 			s.mu.Unlock()
 			s.wg.Add(1)
 			go func() {
@@ -206,6 +212,10 @@ func (s *secureBroker) login(c net.Conn) (expires time.Time, ok bool) {
 			})
 			step++
 			if code != 0 {
+				time.Sleep(s.refuseIn)
+				s.mu.Lock()
+				s.refusals = append(s.refusals, time.Now())
+				s.mu.Unlock()
 				c.Write(resp)
 				return
 			}
@@ -651,35 +661,69 @@ func TestConnectionClosedAfterLoginIsRedialledWithBackoff(t *testing.T) {
 	})
 }
 
-// A topic without a leader (missing, or not authorized) keeps the metadata
-// stale: its refreshes slow down, the other topics are not affected.
-func TestTopicWithoutLeaderSlowsMetadataRefresh(t *testing.T) {
-	loginPacing(t, func(t *testing.T, secured bool, view *clusterView, b *secureBroker, cfg Config) {
-		cfg.DeliveryTimeout = 300 * time.Millisecond
-		p := mustProducer(t, cfg)
-		n := 0
-		for end := time.Now().Add(2 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
-			enqueue(t, p, Record{Topic: "meta", Partition: 0, Value: []byte("a")})
-			enqueue(t, p, Record{Topic: "denied", Partition: 0, Value: []byte("b")})
-			n++
-		}
-		refreshes := p.Stats().MetadataRefreshes
-		t.Logf("%d refreshes in 2s", refreshes)
-		if secured && (refreshes < 3 || refreshes > 20) || !secured && refreshes < 40 {
-			t.Fatalf("%d refreshes", refreshes)
-		}
-		flush(t, p)
-		waitRecords(t, b.fakeBroker, n)
-		if s := p.Stats(); s.MetadataFailures != 0 || s.SentRecords != uint64(n) || s.Failed != uint64(n) || s.Reconnects != 1 {
-			t.Fatalf("stats %+v, %d records per topic", s, n)
-		}
-		view.setLeader("denied", 0, 1)
-		waitUntil(t, 5*time.Second, "delivery once the topic has a leader", func() bool {
-			enqueue(t, p, Record{Topic: "denied", Partition: 0, Value: []byte("b")})
-			time.Sleep(10 * time.Millisecond)
-			return len(b.records()) > n
+// A topic (missing, or not authorized) or a single partition (the topic has
+// fewer than configured) without a leader keeps the metadata stale: its
+// refreshes slow down, the other records are not affected.
+func TestMissingLeaderSlowsMetadataRefresh(t *testing.T) {
+	for name, missing := range map[string]Record{
+		"topic":     {Topic: "denied", Partition: 0, Value: []byte("b")},
+		"partition": {Topic: "meta", Partition: 1, Value: []byte("b")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			loginPacing(t, func(t *testing.T, secured bool, view *clusterView, b *secureBroker, cfg Config) {
+				cfg.DeliveryTimeout = 300 * time.Millisecond
+				p := mustProducer(t, cfg)
+				n := 0
+				for end := time.Now().Add(2 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+					enqueue(t, p, Record{Topic: "meta", Partition: 0, Value: []byte("a")})
+					enqueue(t, p, missing)
+					n++
+				}
+				refreshes := p.Stats().MetadataRefreshes
+				t.Logf("%d refreshes in 2s", refreshes)
+				if secured && (refreshes < 3 || refreshes > 20) || !secured && refreshes < 40 {
+					t.Fatalf("%d refreshes", refreshes)
+				}
+				flush(t, p)
+				waitRecords(t, b.fakeBroker, n)
+				if s := p.Stats(); s.MetadataFailures != 0 || s.SentRecords != uint64(n) || s.Failed != uint64(n) || s.Reconnects != 1 {
+					t.Fatalf("stats %+v, %d records each", s, n)
+				}
+				view.setLeader(missing.Topic, missing.Partition, 1)
+				waitUntil(t, 5*time.Second, "delivery once there is a leader", func() bool {
+					enqueue(t, p, missing)
+					time.Sleep(10 * time.Millisecond)
+					return len(b.records()) > n
+				})
+			})
 		})
-	})
+	}
+}
+
+// The pause between two logins counts from the end of the refused one. A
+// broker that takes longer than the backoff to refuse (Kafka delays the answer
+// on purpose) must not be asked again without a pause.
+func TestSlowRefusalIsStillFollowedByAPause(t *testing.T) {
+	view := newView()
+	b := startSecureBroker(t, view, 1, &secureBroker{account: testAccount(), version: 2, refuseIn: 300 * time.Millisecond})
+	view.setLeader("meta", 0, 1)
+	cfg := testConfig(view, nil)
+	cfg.RetryBackoff, cfg.MaxRetryBackoff = 200*time.Millisecond, 200*time.Millisecond
+	cfg.SCRAM = &SCRAM{Username: "sender", Password: "wrong"}
+	p := mustProducer(t, cfg)
+	for end := time.Now().Add(2500 * time.Millisecond); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		enqueue(t, p, Record{Topic: "meta", Partition: 0, Value: []byte("a")})
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.logins) < 3 {
+		t.Fatalf("%d logins", len(b.logins))
+	}
+	for i := 1; i < len(b.logins); i++ {
+		if pause := b.logins[i].Sub(b.refusals[i-1]); pause < 150*time.Millisecond {
+			t.Errorf("login %d of %d started %v after the previous refusal", i+1, len(b.logins), pause)
+		}
+	}
 }
 
 // A connection that worked for longer than the backoff and then broke (broker

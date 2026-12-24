@@ -2,6 +2,7 @@ package kafka
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -51,7 +52,15 @@ func TestPlaintextWireUnchanged(t *testing.T) {
 			Headers: []Header{{"apm_type", []byte("SCOUTER")}, {"xlog_serializer_version", []byte("V1")}, {"xlog_application", []byte("app")}}})
 		flush(t, p)
 		waitRecords(t, b, 1)
-		w.stop()
+		// The producer ends first and the recorder reads up to its EOF: a
+		// request after the record would be kept too.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		abandoned, err := p.Close(ctx)
+		cancel()
+		if err != nil || abandoned != 0 {
+			t.Fatalf("%s: close: %d %v", tc.name, abandoned, err)
+		}
+		w.waitEOF(t)
 		got[tc.name] = w.frames
 	}
 	if os.Getenv("SCOUTER_RECORD_PLAINTEXT_WIRE") == "1" {
@@ -129,6 +138,22 @@ func recordWire(t *testing.T, b *fakeBroker) *wireRecorder {
 	}()
 	t.Cleanup(w.stop)
 	return w
+}
+
+// waitEOF returns when the client has closed every connection.
+func (w *wireRecorder) waitEOF(t *testing.T) {
+	t.Helper()
+	w.ln.Close()
+	ended := make(chan struct{})
+	go func() {
+		w.wg.Wait()
+		close(ended)
+	}()
+	select {
+	case <-ended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the closed producer left a connection open")
+	}
 }
 
 func (w *wireRecorder) stop() {

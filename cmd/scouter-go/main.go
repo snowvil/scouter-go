@@ -199,13 +199,9 @@ func main() {
 		finish()
 		os.Exit(1)
 	}
-	var kafkaSecurity *server.PulseSecurity
 	if *pulseConf != "" || fromConf.pulse != nil {
 		if *pulseAcks != 0 && *pulseAcks != 1 && *pulseAcks != -1 {
 			fatal("--pulse-kafka-acks must be 0, 1 or -1")
-		}
-		if kafkaSecurity, err = pulseSecurity.load(explicit, os.LookupEnv); err != nil {
-			fatal(err)
 		}
 	}
 	if *pulseConf != "" {
@@ -221,9 +217,14 @@ func main() {
 		for _, k := range unknown {
 			log.Printf("pulse: unknown key %s ignored", k)
 		}
-		cfg.Pulse = &server.PulseConfig{Values: values, Acks: int16(*pulseAcks), Security: kafkaSecurity}
+		cfg.Pulse = &server.PulseConfig{Values: values, Acks: int16(*pulseAcks)}
 	} else if fromConf.pulse != nil {
-		cfg.Pulse = &server.PulseConfig{Values: fromConf.pulse, Acks: int16(*pulseAcks), Security: kafkaSecurity}
+		cfg.Pulse = &server.PulseConfig{Values: fromConf.pulse, Acks: int16(*pulseAcks)}
+	}
+	if cfg.Pulse != nil {
+		if cfg.Pulse.Security, err = loadPulseSecurity(pulseSecurity, explicit, cfg.Pulse.Values); err != nil {
+			fatal(err)
+		}
 	}
 	if *profileDir != "" {
 		if stopProfiles, err = startProfiles(*profileDir); err != nil {

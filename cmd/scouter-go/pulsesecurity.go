@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 
+	"github.com/snowvil/scouter-go/internal/pulse"
 	"github.com/snowvil/scouter-go/internal/pulse/kafka"
 	"github.com/snowvil/scouter-go/internal/server"
 )
@@ -75,13 +77,9 @@ func (f *pulseSecurityFlags) load(explicit map[string]bool, lookupEnv func(strin
 	}
 	s := &server.PulseSecurity{TLS: f.tls}
 	if f.caFile != "" {
-		pem, err := os.ReadFile(f.caFile)
-		if err != nil {
+		var err error
+		if s.RootCAs, err = readCAFile(f.caFile); err != nil {
 			return nil, fmt.Errorf("--%s: %w", flagPulseCAFile, err)
-		}
-		s.RootCAs = x509.NewCertPool()
-		if !s.RootCAs.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("--%s: no PEM certificate in %s", flagPulseCAFile, f.caFile)
 		}
 	}
 	if f.username != "" {
@@ -102,6 +100,47 @@ func (f *pulseSecurityFlags) load(explicit map[string]bool, lookupEnv func(strin
 		s.SCRAM = &kafka.SCRAM{Username: f.username, Password: password}
 	}
 	return s, nil
+}
+
+// readCAFile reads every certificate of a PEM file. Unlike
+// CertPool.AppendCertsFromPEM it refuses a file with a damaged block instead
+// of skipping it, which would show up only later as an unknown CA.
+func readCAFile(path string) (*x509.CertPool, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	pool, read := x509.NewCertPool(), 0
+	for rest := raw; ; {
+		var block *pem.Block
+		if block, rest = pem.Decode(rest); block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		if cert, err := x509.ParseCertificate(block.Bytes); err == nil {
+			pool.AddCert(cert)
+			read++
+		}
+	}
+	if read == 0 {
+		return nil, fmt.Errorf("no PEM certificate in %s", path)
+	}
+	if want := bytes.Count(raw, []byte("-----BEGIN CERTIFICATE-----")); read != want {
+		return nil, fmt.Errorf("%s: only %d of %d certificates are readable", path, read, want)
+	}
+	return pool, nil
+}
+
+// loadPulseSecurity reads the options only for a stream that will start: a
+// disabled one needs no files, and values that do not parse only turn Pulse
+// off (server.Open logs why).
+func loadPulseSecurity(f *pulseSecurityFlags, explicit map[string]bool, values map[string]string) (*server.PulseSecurity, error) {
+	if conf, err := pulse.ParseJavaConfig(values); err != nil || !conf.Enable {
+		return nil, nil
+	}
+	return f.load(explicit, os.LookupEnv)
 }
 
 // readPasswordFile returns the single line of the file without its line end.

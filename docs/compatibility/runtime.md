@@ -104,7 +104,7 @@ Pulse가 켜지면 ingest는 Java `XLogCore`/`ProfileCore`가 `PlugInManager`를
 
 ### Pulse Kafka TLS와 SCRAM
 
-Go 전용 선택 기능이다. 아래 옵션을 하나도 주지 않으면 기존과 같이 평문으로 접속하고 같은 바이트를 보낸다(`internal/pulse/kafka`의 `TestPlaintextWireUnchanged`가 변경 전 기록과 비교한다). Pulse가 꺼져 있으면 이 옵션들은 읽지도 검증하지도 않는다.
+Go 전용 선택 기능이다. 아래 옵션을 하나도 주지 않으면 기존과 같이 평문으로 접속하고 같은 바이트를 보낸다(`internal/pulse/kafka`의 `TestPlaintextWireUnchanged`가 변경 전 기록과 비교한다). Pulse가 꺼져 있으면(`ext_plugin_pulse_enable=false` 포함) 이 옵션들은 읽지도 검증하지도 않는다. Pulse 설정 값을 해석하지 못해 Pulse만 꺼지는 경우도 같다.
 
 ```sh
 # 비밀번호 파일은 서버 계정만 읽게 만든다. 비밀번호 한 줄을 입력하고 Ctrl-D를 누른다.
@@ -118,24 +118,24 @@ Go 전용 선택 기능이다. 아래 옵션을 하나도 주지 않으면 기�
   --pulse-kafka-sasl-password-file conf/kafka-password
 ```
 
-`conf/scouter.conf`의 `ext_plugin_pulse_kafka_servers`는 broker의 TLS listener를 가리켜야 한다. `scripts/scouter-go.sh`를 쓰면 같은 옵션을 `SCOUTER_EXTRA_ARGS`에 넣는다(공백으로 나뉘므로 값에 공백을 쓸 수 없다).
+`conf/scouter.conf`의 `ext_plugin_pulse_kafka_servers`는 broker의 TLS listener를 가리켜야 한다. `scripts/scouter-go.sh`를 쓰면 같은 옵션을 `SCOUTER_EXTRA_ARGS`에 넣는다(공백으로 나뉘므로 값에 공백을 쓸 수 없다). 비밀번호 환경 변수를 `scouter-go.env`에 적을 때는 `export SCOUTER_PULSE_KAFKA_SASL_PASSWORD='...'`처럼 `export`를 붙여야 서버에 전달된다. 이때는 그 파일도 서버 계정만 읽게 한다.
 
 - **조합**: TLS와 SCRAM은 따로 켤 수 있다. TLS 없이 SCRAM만 켜면 record가 암호화되지 않고 로그인 교환이 비밀번호 추측에 쓰일 수 있어 기동 시 `WARNING`을 남긴다.
 - **인증서 검증**: 접속하는 주소의 호스트 이름 또는 IP가 인증서의 SAN에 있어야 한다. bootstrap 주소뿐 아니라 broker가 metadata로 알려 주는 advertised 주소도 인증서와 맞아야 한다. 검증을 끄는 옵션은 없다.
 - **비밀번호 노출**: 비밀번호는 로그·오류·지표에 쓰지 않는다. `scouter.conf`의 `${...}` 치환과 환경 변수 fallback에서도 위 환경 변수는 보이지 않는다.
-- **시작 오류(exit 1)**: 빈 값, 읽을 수 없는 파일, PEM 인증서가 없는 CA 파일, TLS 없는 CA 파일, 비밀번호 없는 사용자 이름, 사용자 이름 없는 비밀번호.
+- **시작 오류(exit 1)**: 빈 값, 읽을 수 없는 파일, PEM 인증서가 없거나 읽을 수 없는 인증서가 하나라도 섞인 CA 파일, TLS 없는 CA 파일, 비밀번호 없는 사용자 이름, 사용자 이름 없는 비밀번호.
 - **실행 중 오류**: TLS 검증이나 인증 실패는 서버를 멈추지 않는다. 수집과 저장은 계속되고 Pulse record만 전송에 실패한다. 평문이나 무인증으로 되돌아가지 않는다. 로그의 `pulse kafka metadata.dial`·`produce.connect` 줄과 `/health`의 `pulse.sinkErrors`, `pulse.kafka.MetadataFailures`·`Failed`로 확인한다. 연결에 실패하거나 연결이 1초를 못 넘기고 끊기면 재시도 간격이 100ms(`RetryBackoff`)에서 두 배씩 1초(`MaxRetryBackoff`)까지 늘어난다. 1초 이상 유지된 연결이 끊기면(broker 재시작 등) 바로 다시 연결한다.
 - **설정 변경**: 파일과 환경 변수는 기동할 때 한 번 읽는다. 비밀번호나 CA를 바꾸면 재기동한다.
 - **session lifetime**: broker가 인증 유효 시간을 주면(`connections.max.reauth.ms`) 그 85%가 지난 뒤의 첫 전송 전에 새로 연결한다.
-- **broker 버전**: SCRAM을 켜면 `SaslHandshake` v1과 `SaslAuthenticate`가 있는 Kafka 1.0 이상이 필요하다. 켜지 않으면 버전 요구는 기존과 같다.
+- **broker 버전**: SCRAM을 켜면 `SaslHandshake` v1과 `SaslAuthenticate`가 있는 Kafka 1.0 이상이 필요하다. 계정의 SCRAM 반복 횟수는 4096 이상 100,000 이하여야 한다. 켜지 않으면 버전 요구는 기존과 같다.
 - **acks**: 인증을 켤 때는 `--pulse-kafka-acks=1`을 권장한다. 기본값은 그대로 0이다. 격리 Kafka 4.0.0(SASL_SSL)에서 두 topic 중 하나의 권한만 뺐을 때의 결과는 다음과 같다(합성 부하 200 tx/s, 10초).
 
   | 빠진 권한 | `acks=0` | `acks=1` |
   |---|---|---|
-  | Write만 없음(Describe 있음) | 권한 오류가 로그에 나오지 않고 `produce.request`의 연결 끊김 오류만 보인다. broker가 연결을 끊어 **같은 broker로 가는 권한 있는 topic의 record도 대부분 유실**된다(측정에서 552건 중 482건). 유실분은 `Failed`와 `SentRecords`에 나뉘어 들어가므로 `SentRecords`를 도착 수로 볼 수 없다. 재로그인은 위 재시도 간격을 따른다 | `produce.partition`에 `TOPIC_AUTHORIZATION_FAILED`가 나오고 `Failed`로 센다. 다른 topic은 영향이 없다 |
+  | Write만 없음(Describe 있음) | 권한 오류가 로그에 나오지 않고 `produce.request`의 연결 끊김 오류만 보인다. broker가 연결을 끊어 **같은 broker로 가는 권한 있는 topic의 record도 대부분 유실**된다(측정에서 562건 중 488건). 유실분은 `Failed`와 `SentRecords`에 나뉘어 들어가므로 `SentRecords`를 도착 수로 볼 수 없다. 재로그인은 위 재시도 간격을 따른다 | `produce.partition`에 `TOPIC_AUTHORIZATION_FAILED`가 나오고 `Failed`로 센다. 다른 topic은 영향이 없다 |
   | Write와 Describe 모두 없음 | `metadata.topic`에 `TOPIC_AUTHORIZATION_FAILED`가 나오고 전송 기한이 지나 `Failed`로 센다. 다른 topic은 영향이 없다 | `acks=0`과 같다 |
 
-- **topic 권한**: 계정에는 두 Pulse topic 모두의 Write와 Describe가 필요하다. 쓸 수 있는 leader가 없는 topic(권한 없음, 아직 없는 topic)이 있으면 metadata 재조회 간격도 1초까지 늘어나므로, 권한을 고치거나 topic을 만든 뒤 전송 시작이 최대 약 1초 늦을 수 있다. 이 간격 조절은 TLS나 SCRAM을 켰을 때만 적용한다.
+- **topic 권한**: 계정에는 두 Pulse topic 모두의 Write와 Describe가 필요하다. Kafka 기본 authorizer는 Write를 허용하면 Describe도 허용하므로 ACL은 Write만 주면 된다. 권한이 없거나 아직 없는 topic, leader가 없는 partition 때문에 metadata를 2초 안에 거듭 다시 조회하면 간격이 1초까지 늘어나므로, 원인이 해결된 뒤 전송 시작이 최대 약 1초 늦을 수 있다. 이 간격 조절은 TLS나 SCRAM을 켰을 때만 적용한다.
 - **미지원**: SCRAM-SHA-256, mTLS(client 인증서), OAuth.
 
 주기 sync와 retention은 수집 goroutine 밖의 maintenance goroutine이 실행한다. 둘 다 storage gate를 잡으며, 실패는 로그로 남기고 `maintenanceErrors`로 계수한 뒤 다음 주기에 재시도한다. 자동 crash 복구([recovery-retention](recovery-retention.md))는 `storage recovery` 로그와 `recoveries`로 남긴다. UDP는 종료 시 queue에 남아 처리하지 못한 datagram을 `ShutdownDiscarded`로 따로 센다. `Rejected`는 크기 초과와 serving 중 queue 포화만 뜻한다. fragment 재조립 상한 초과는 `AssemblyRejected`로 세며 `Malformed`에 넣지 않는다(2026-10-23).

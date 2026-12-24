@@ -75,20 +75,6 @@ func (c *cluster) leader(tp topicPartition) (int32, string, bool) {
 	return node, addr, ok
 }
 
-// leadsAll reports whether every topic has a partition with a known leader.
-func (c *cluster) leadsAll(topics []string) bool {
-	led := make(map[string]struct{}, len(c.topics))
-	for tp := range c.leaders {
-		led[tp.topic] = struct{}{}
-	}
-	for _, t := range topics {
-		if _, ok := led[t]; !ok {
-			return false
-		}
-	}
-	return true
-}
-
 // NewProducer validates cfg and starts the coordinator. It does not contact a
 // broker: metadata is fetched lazily so a down cluster never blocks startup.
 func NewProducer(cfg Config) (*Producer, error) {
@@ -318,24 +304,32 @@ func (p *Producer) maybeRefreshMetadata() {
 		return
 	}
 	meta, err := p.fetchMetadata(topics)
+	from, again := now, false
+	if p.cfg.secured() {
+		// Every refresh is another login. The wait starts when this one ended (a
+		// slow login must not use it up), and a view that did not hold keeps
+		// slowing down like a failure: a partition without a leader, a topic
+		// without permission, a repeated NOT_LEADER. Twice the longest wait,
+		// because at that wait the next refresh always starts a little after it.
+		from = time.Now()
+		again = p.meta != nil && now.Sub(p.meta.fetched) < 2*p.cfg.MaxRetryBackoff
+	}
 	if err != nil {
 		atomic.AddUint64(&p.refreshFailures, 1)
-		p.nextRefresh = now.Add(p.backoff)
+		p.nextRefresh = from.Add(p.backoff)
 		p.backoff = min(p.backoff*2, p.cfg.MaxRetryBackoff)
 		return
 	}
 	p.meta = meta
 	p.metaStale.Store(false)
 	atomic.AddUint64(&p.refreshes, 1)
-	if p.cfg.secured() && !meta.leadsAll(topics) {
-		// The topic keeps the view stale (missing, or no permission for it) and
-		// every refresh is another login: slow down as after a failure.
-		p.nextRefresh = now.Add(p.backoff)
+	if again {
+		p.nextRefresh = from.Add(p.backoff)
 		p.backoff = min(p.backoff*2, p.cfg.MaxRetryBackoff)
 		return
 	}
 	p.backoff = p.cfg.RetryBackoff
-	p.nextRefresh = now.Add(p.cfg.RetryBackoff)
+	p.nextRefresh = from.Add(p.cfg.RetryBackoff)
 }
 
 // fetchMetadata tries the last known brokers first, then bootstrap addresses.
