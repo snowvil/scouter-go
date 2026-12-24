@@ -183,6 +183,38 @@ func TestPulseSecurityStartup(t *testing.T) {
 	}
 }
 
+// Options that protect nothing because Pulse is not configured are called out
+// once; without them the log says nothing about security.
+func TestPulseSecurityWithoutPulse(t *testing.T) {
+	const warning = "WARNING: pulse: the Kafka TLS/SCRAM options are ignored"
+	for _, tc := range []struct {
+		name      string
+		args, env []string
+		want      int
+	}{
+		{"no options", nil, nil, 0},
+		{"tls off", []string{"--pulse-kafka-tls=false"}, nil, 0},
+		{"tls", []string{"--pulse-kafka-tls"}, nil, 1},
+		{"files that do not exist", []string{"--pulse-kafka-tls", "--pulse-kafka-tls-ca-file", "missing", "--pulse-kafka-sasl-username", "u", "--pulse-kafka-sasl-password-file", "missing"}, nil, 1},
+		{"password in the environment", nil, []string{pulsePasswordEnv + "=" + testKafkaPassword}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := startServer(t, t.TempDir(), tc.env, tc.args...)
+			s.exitFile()
+			s.cmd.Process.Signal(syscall.SIGTERM)
+			if code := s.wait(20 * time.Second); code != 0 {
+				t.Errorf("exit code %d", code)
+			}
+			stdout, stderr := s.output()
+			out := stdout + stderr
+			if n := strings.Count(out, warning); n != tc.want || strings.Contains(out, testKafkaPassword) {
+				t.Errorf("%d warnings, want %d:\n%s", n, tc.want, out)
+			}
+		})
+	}
+}
+
 // scouter.conf values may refer to the environment, and a Client that is
 // allowed to edit the file can list them: the password must not be reachable,
 // neither as ${name} nor through the missing-key fallback.

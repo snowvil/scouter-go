@@ -56,6 +56,12 @@ func registerPulseSecurityFlags(fs *flag.FlagSet) *pulseSecurityFlags {
 	return f
 }
 
+// given reports whether any of the options was used, valid or not.
+func (f *pulseSecurityFlags) given(explicit map[string]bool, lookupEnv func(string) (string, bool)) bool {
+	_, envSet := lookupEnv(pulsePasswordEnv)
+	return f.tls || explicit[flagPulseCAFile] || explicit[flagPulseUsername] || explicit[flagPulsePasswordFile] || envSet
+}
+
 // load validates the options together and reads the files. An option given
 // with an empty value is an error, not "off": it is usually an unset variable
 // in a start script, and ignoring it would connect without protection.

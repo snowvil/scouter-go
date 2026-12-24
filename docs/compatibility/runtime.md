@@ -104,7 +104,7 @@ Pulse가 켜지면 ingest는 Java `XLogCore`/`ProfileCore`가 `PlugInManager`를
 
 ### Pulse Kafka TLS와 SCRAM
 
-Go 전용 선택 기능이다. 아래 옵션을 하나도 주지 않으면 기존과 같이 평문으로 접속하고 같은 바이트를 보낸다(`internal/pulse/kafka`의 `TestPlaintextWireUnchanged`가 변경 전 기록과 비교한다). Pulse가 꺼져 있으면(`ext_plugin_pulse_enable=false` 포함) 이 옵션들은 읽지도 검증하지도 않는다. Pulse 설정 값을 해석하지 못해 Pulse만 꺼지는 경우도 같다.
+Go 전용 선택 기능이다. 아래 옵션을 하나도 주지 않으면 기존과 같이 평문으로 접속하고 같은 바이트를 보낸다(`internal/pulse/kafka`의 `TestPlaintextWireUnchanged`가 변경 전 기록과 비교한다). Pulse가 꺼져 있으면(`ext_plugin_pulse_enable=false` 포함) 이 옵션들은 읽지도 검증하지도 않는다. Pulse 설정 값을 해석하지 못해 Pulse만 꺼지는 경우도 같다. Pulse 설정 자체가 없는데(`--pulse-conf`도 `scouter.conf`의 `ext_plugin_pulse_*`도 없음) 이 옵션이나 비밀번호 환경 변수를 주면 기동할 때 무시한다는 `WARNING` 한 줄을 남긴다.
 
 ```sh
 # 비밀번호 파일은 서버 계정만 읽게 만든다. 비밀번호 한 줄을 입력하고 Ctrl-D를 누른다.
@@ -124,7 +124,7 @@ Go 전용 선택 기능이다. 아래 옵션을 하나도 주지 않으면 기�
 - **인증서 검증**: 접속하는 주소의 호스트 이름 또는 IP가 인증서의 SAN에 있어야 한다. bootstrap 주소뿐 아니라 broker가 metadata로 알려 주는 advertised 주소도 인증서와 맞아야 한다. 검증을 끄는 옵션은 없다.
 - **비밀번호 노출**: 비밀번호는 로그·오류·지표에 쓰지 않는다. `scouter.conf`의 `${...}` 치환과 환경 변수 fallback에서도 위 환경 변수는 보이지 않는다.
 - **시작 오류(exit 1)**: 빈 값, 읽을 수 없는 파일, PEM 인증서가 없거나 읽을 수 없는 인증서가 하나라도 섞인 CA 파일, TLS 없는 CA 파일, 비밀번호 없는 사용자 이름, 사용자 이름 없는 비밀번호.
-- **실행 중 오류**: TLS 검증이나 인증 실패는 서버를 멈추지 않는다. 수집과 저장은 계속되고 Pulse record만 전송에 실패한다. 평문이나 무인증으로 되돌아가지 않는다. 로그의 `pulse kafka metadata.dial`·`produce.connect` 줄과 `/health`의 `pulse.sinkErrors`, `pulse.kafka.MetadataFailures`·`Failed`로 확인한다. 연결에 실패하거나 연결이 1초를 못 넘기고 끊기면 재시도 간격이 100ms(`RetryBackoff`)에서 두 배씩 1초(`MaxRetryBackoff`)까지 늘어난다. 1초 이상 유지된 연결이 끊기면(broker 재시작 등) 바로 다시 연결한다.
+- **실행 중 오류**: TLS 검증이나 인증 실패는 서버를 멈추지 않는다. 수집과 저장은 계속되고 Pulse record만 전송에 실패한다. 평문이나 무인증으로 되돌아가지 않는다. 로그의 `pulse kafka metadata.dial`·`produce.connect` 줄과 `/health`의 `pulse.sinkErrors`, `pulse.kafka.MetadataFailures`·`Failed`로 확인한다. 연결에 실패하거나 연결이 1초를 못 넘기고 끊기면 재시도 간격이 100ms(`RetryBackoff`)에서 두 배씩 1초(`MaxRetryBackoff`)까지 늘어난다. 1초 이상 유지된 연결이 끊기면(broker 재시작 등) 바로 다시 연결한다. `ext_plugin_pulse_kafka_produce_timeout`을 줄여 전송 기한(이 값+100ms)의 절반이 1초보다 짧아지면 그 절반을 간격의 상한으로 쓴다(500ms면 300ms).
 - **설정 변경**: 파일과 환경 변수는 기동할 때 한 번 읽는다. 비밀번호나 CA를 바꾸면 재기동한다.
 - **session lifetime**: broker가 인증 유효 시간을 주면(`connections.max.reauth.ms`) 그 85%가 지난 뒤의 첫 전송 전에 새로 연결한다.
 - **broker 버전**: SCRAM을 켜면 `SaslHandshake` v1과 `SaslAuthenticate`가 있는 Kafka 1.0 이상이 필요하다. 계정의 SCRAM 반복 횟수는 4096 이상 100,000 이하여야 한다. 켜지 않으면 버전 요구는 기존과 같다.

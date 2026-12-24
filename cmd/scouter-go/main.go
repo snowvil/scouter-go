@@ -225,6 +225,8 @@ func main() {
 		if cfg.Pulse.Security, err = loadPulseSecurity(pulseSecurity, explicit, cfg.Pulse.Values); err != nil {
 			fatal(err)
 		}
+	} else if pulseSecurity.given(explicit, os.LookupEnv) {
+		log.Print("WARNING: pulse: the Kafka TLS/SCRAM options are ignored because there is no Pulse configuration (--pulse-conf or ext_plugin_pulse_* in scouter.conf)")
 	}
 	if *profileDir != "" {
 		if stopProfiles, err = startProfiles(*profileDir); err != nil {
