@@ -431,7 +431,8 @@ func TestClientUpstreamWaitClientGoneStatsAndLog(t *testing.T) {
 	conn.(*net.TCPConn).SetLinger(0)
 	conn.Close()
 	logs.waitLines(t, "Client : "+peer+" open #1", "Client : "+peer+" closed")
-	waitStats(t, server, "closed error", func(st TCPStats) bool { return st.Errors == 1 })
+	// Errors rises before the class total: the connection has to be done too.
+	waitStats(t, server, "closed error", func(st TCPStats) bool { return st.Errors == 1 && st.Active == 0 })
 	if st := server.Stats(); st.ClosedErrors != 1 || st.TimeoutErrors+st.OtherErrors+st.LimitErrors+st.UnsupportedErrors+st.UnauthorizedErrors != 0 {
 		t.Fatalf("stats %+v", st)
 	}

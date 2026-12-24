@@ -31,7 +31,9 @@ func TestTCPConnectionErrorsRateLimited(t *testing.T) {
 		conn := dialTCP(t, listener)
 		clientLogin(t, conn)
 	}
-	waitStats(t, server, "progress timeouts", func(st TCPStats) bool { return st.Errors == clients })
+	// Errors rises before the class total and the event: the connections have
+	// to be done too.
+	waitStats(t, server, "progress timeouts", func(st TCPStats) bool { return st.Errors == clients && st.Active == 0 })
 	var got []ErrorEvent
 	for _, e := range events() {
 		if e.Operation == "tcp.connection" {
@@ -54,14 +56,14 @@ func TestTCPConnectionErrorsUnknownMagicApart(t *testing.T) {
 		conn := dialTCP(t, listener)
 		conn.Write([]byte("GET / HTTP/1.0\r\n\r\n"))
 	}
-	waitStats(t, server, "unknown magic errors", func(st TCPStats) bool { return st.UnsupportedErrors == 3 })
+	waitStats(t, server, "unknown magic errors", func(st TCPStats) bool { return st.Errors == 3 && st.Active == 0 })
 	n := 0
 	for _, e := range events() {
 		if e.Operation == "tcp.connection" {
 			n++
 		}
 	}
-	if st := server.Stats(); n != 1 || st.OtherErrors != 0 || st.Errors != 3 {
+	if st := server.Stats(); n != 1 || st.OtherErrors != 0 || st.UnsupportedErrors != 3 || st.Errors != 3 {
 		t.Fatalf("events=%d stats %+v", n, st)
 	}
 }
