@@ -119,6 +119,15 @@ public final class InteropHarness {
                 "Original Host UDP sender rejected synthetic " + pack.getClass().getSimpleName());
     }
 
+    // Separate datagrams are processed concurrently: a seed whose arrival order
+    // matters waits until the previous XLog can be read back.
+    static void xlogPersisted(long txid) throws Exception {
+        MapPack stored = new MapPack();
+        stored.put("date", date);
+        stored.put("txid", txid);
+        eventually("ordered seed XLog persisted", () -> one(RequestCmd.XLOG_READ_BY_TXID, stored) instanceof XLogPack);
+    }
+
     private static void seed() throws Exception {
         Configure configure = Configure.getInstance();
         require(NAME.equals(configure.getObjName()) && configure.getObjHash() == OBJECT,
@@ -163,6 +172,7 @@ public final class InteropHarness {
         xlog.xType = XLogTypes.WEB_SERVICE;
         xlog.text1 = "synthetic-xlog-tail";
         send(xlog);
+        xlogPersisted(TXID); // first in the realtime ring
 
         XLogProfilePack first = new XLogProfilePack();
         first.time = time;
@@ -207,8 +217,7 @@ public final class InteropHarness {
             extra.elapsed = i == 1 ? 40 : 250;
             extra.xType = XLogTypes.WEB_SERVICE;
             send(extra);
-            MapPack stored=new MapPack();stored.put("date",date);stored.put("txid",extra.txid);
-            eventually("ordered seed XLog persisted", () -> one(RequestCmd.XLOG_READ_BY_TXID,stored) instanceof XLogPack);
+            xlogPersisted(extra.txid);
         }
     }
 
