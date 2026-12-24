@@ -47,7 +47,7 @@ Kafka producer(`internal/pulse/kafka`)와 server flag/stat 연결은 이 패키�
 | SCRAM | 서버 nonce가 client nonce를 이어받는지, 반복 횟수가 4096 이상 100,000 이하인지, challenge가 4KiB 이하인지, 서버 서명이 맞는지 확인하고 하나라도 어긋나면 연결을 버린다. 이름과 비밀번호는 SASLprep 없이 UTF-8 그대로 쓴다 |
 | 시간 상한 | TCP와 TLS handshake는 `DialTimeout`, 연결 준비 전체는 `DialTimeout + RequestTimeout`. `Close` 강제 종료가 중단시킨다 |
 | 실패 | 평문·무인증으로 재시도하지 않는다. TLS나 SCRAM을 켠 경우에만 다음 간격을 적용한다. 전송 연결: 준비 실패 또는 `MaxRetryBackoff`를 못 넘긴 연결의 Produce 실패마다 `RetryBackoff`에서 `MaxRetryBackoff`까지 두 배씩 늘린다. 로그인 성공만으로는 초기화하지 않고, `MaxRetryBackoff` 이상 유지된 연결이 끝나면 초기화해 바로 다시 연결한다. session lifetime·`IdleReconnect`·주소 변경으로 직접 닫은 경우는 기다리지 않는다. metadata: 직전 성공 조회에서 `2 × MaxRetryBackoff` 안에 다시 조회하게 되면 조회에 성공해도 실패 때와 같은 단계로 늘리고(`MetadataFailures`는 올리지 않음), 아니면 초기화한다. 간격은 조회가 끝난 시각부터 센다. 두 간격의 상한은 `DeliveryTimeout`의 절반을 넘지 않는다 |
-| 밀린 batch | TLS나 SCRAM을 켠 경우에만, worker 큐가 찬 broker의 batch는 job으로 묶지 않고 broker별로 순서대로 보류한다. 큐에 자리가 나거나 metadata가 바뀌면 새 batch보다 먼저 내보낸다. 보류 중에도 `DeliveryTimeout`과 `BufferBytes`를 적용한다. 평문의 묶음과 순서는 기존과 같다 |
+| 밀린 batch | TLS나 SCRAM을 켠 경우에만, worker 큐가 찬 broker의 batch는 job으로 묶지 않고 broker별로 순서대로 보류한다. 큐에 자리가 나거나 metadata가 바뀌면 새 batch보다 먼저 내보낸다. 보류 중에도 `DeliveryTimeout`과 `BufferBytes`를 적용한다. 다만 leader 변경으로 두 broker의 보류분이 막힌 broker 하나로 합쳐지면 일부 batch의 만료 처리(`Failed` 집계와 메모리 반환)가 다음 metadata 변경이나 큐에 자리가 날 때까지 늦어질 수 있으며, 기한이 지난 batch를 큐에 넣지는 않는다. 평문의 묶음과 순서는 기존과 같다 |
 | 연결 닫기 | 오류나 강제 종료로 닫을 때는 아래 TCP를 바로 닫는다(TLS close_notify를 기다리지 않음). 정상 종료·재연결은 close_notify를 보낸다 |
 | session lifetime | 받은 값의 85%가 지나면 다음 전송 전에 새로 연결한다. 같은 연결에서 재인증하지 않는다 |
 | 미지원 | SCRAM-SHA-256, mTLS, OAuth, SaslHandshake v0(Kafka 1.0 미만) |

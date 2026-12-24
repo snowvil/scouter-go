@@ -636,10 +636,13 @@ func (p *Producer) runWorker(w *worker) {
 	for j := range w.jobs {
 		p.send(w, j)
 	}
+	// Close outside the lock and forget the connection only afterwards, so
+	// that closeAllConns can abort a TLS goodbye the peer does not read.
 	w.mu.Lock()
-	w.conn.close()
-	w.conn = nil
+	conn := w.conn
 	w.mu.Unlock()
+	conn.close()
+	w.setConn(nil)
 }
 
 func (w *worker) setConn(c *brokerConn) {

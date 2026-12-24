@@ -91,8 +91,8 @@ func TestTLSVerifiesDNSName(t *testing.T) {
 }
 
 // stuckTLS is a client TLS connection whose peer finished the handshake and
-// then stopped reading; a graceful close waits 5s for it.
-func stuckTLS(t *testing.T, cfg *Config) *brokerConn {
+// then stopped reading (peer); a graceful close waits 5s for it.
+func stuckTLS(t *testing.T, cfg *Config) (c *brokerConn, peer net.Conn) {
 	t.Helper()
 	ca := newTestCA(t)
 	client, server := net.Pipe()
@@ -106,7 +106,7 @@ func stuckTLS(t *testing.T, cfg *Config) *brokerConn {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	return &brokerConn{addr: "stuck", conn: conn, raw: client, cfg: cfg, writer: newBatchWriter(cfg.Compression)}
+	return &brokerConn{addr: "stuck", conn: conn, raw: client, cfg: cfg, writer: newBatchWriter(cfg.Compression)}, server
 }
 
 func TestFailedTLSConnectionClosesAtOnce(t *testing.T) {
@@ -115,7 +115,8 @@ func TestFailedTLSConnectionClosesAtOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	newProducer := func() (*Producer, *worker) {
-		w := &worker{node: 1, conn: stuckTLS(t, &cfg)}
+		conn, _ := stuckTLS(t, &cfg)
+		w := &worker{node: 1, conn: conn}
 		p := &Producer{cfg: cfg, workers: map[int32]*worker{1: w}, forceCtx: context.Background()}
 		p.acc.init(cfg.MaxTopics)
 		return p, w
@@ -142,6 +143,31 @@ func TestFailedTLSConnectionClosesAtOnce(t *testing.T) {
 	quick("forced shutdown", p.closeAllConns)
 	if _, err := w.conn.raw.Write([]byte("a")); !errors.Is(err, io.ErrClosedPipe) {
 		t.Errorf("connection still open: %v", err)
+	}
+}
+
+// A worker that is saying goodbye to such a peer must not lock out the abort
+// of a forced shutdown.
+func TestForcedShutdownInterruptsTLSGoodbye(t *testing.T) {
+	cfg, err := Config{Bootstrap: []string{"127.0.0.1:1"}, TLS: true}.normalized()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, peer := stuckTLS(t, &cfg)
+	w := &worker{node: 1, conn: conn, jobs: make(chan *job)}
+	p := &Producer{cfg: cfg, workers: map[int32]*worker{1: w}}
+	p.wg.Add(1)
+	go p.runWorker(w)
+	close(w.jobs)
+	// One byte of the close_notify: the worker is now waiting for the rest.
+	if _, err := io.ReadFull(peer, make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	p.closeAllConns()
+	p.wg.Wait()
+	if d := time.Since(started); d > 2*time.Second || w.conn != nil {
+		t.Fatalf("forced shutdown took %v, connection %v", d, w.conn)
 	}
 }
 

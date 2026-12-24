@@ -51,14 +51,19 @@ func (d *dispatchBench) setLeaders(node int32) {
 func (d *dispatchBench) tick(t *testing.T) {
 	t.Helper()
 	for i := range int32(benchPartitions) {
-		if _, err := d.acc.add(Record{Topic: "t", Partition: i, Value: binary.BigEndian.AppendUint32(nil, d.next)}, d.now, &d.cfg); err != nil {
-			t.Fatal(err)
-		}
+		d.add(t, i)
 		d.dispatch(d.now, false)
 	}
 	d.next++
 	d.now = d.now.Add(d.cfg.Linger)
 	d.dispatch(d.now, false) // seal, so that every batch holds one record
+}
+
+func (d *dispatchBench) add(t *testing.T, partition int32) {
+	t.Helper()
+	if _, err := d.acc.add(Record{Topic: "t", Partition: partition, Value: binary.BigEndian.AppendUint32(nil, d.next)}, d.now, &d.cfg); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // take empties one worker's queue and returns the record numbers it got per
@@ -69,7 +74,7 @@ func (d *dispatchBench) take(w *worker, into map[int32][]uint32) int {
 		select {
 		case j := <-w.jobs:
 			for _, b := range j.batches {
-				into[b.tp.partition] = append(into[b.tp.partition], binary.BigEndian.Uint32(b.records[len(b.records)-5:]))
+				into[b.tp.partition] = append(into[b.tp.partition], recordNumber(b))
 				d.complete(b, nil)
 				n++
 			}
@@ -77,6 +82,11 @@ func (d *dispatchBench) take(w *worker, into map[int32][]uint32) int {
 			return n
 		}
 	}
+}
+
+// recordNumber reads the value of the only record of b.
+func recordNumber(b *batch) uint32 {
+	return binary.BigEndian.Uint32(b.records[len(b.records)-5:])
 }
 
 func inOrder(t *testing.T, got map[int32][]uint32, from, to uint32) {
@@ -190,6 +200,79 @@ func TestBlockedBrokerKeepsOrderAroundLargeBatches(t *testing.T) {
 }
 
 func first(b []*batch, _ time.Time) []*batch { return b }
+
+// Parked batches go out before the new ones collected by the same dispatch.
+func TestParkedBatchesGoBeforeNewOnes(t *testing.T) {
+	d := newDispatchBench(t, true)
+	for range 10 {
+		d.tick(t)
+	}
+	got := map[int32][]uint32{}
+	for range 2 {
+		if len(d.parked[1]) == 0 {
+			t.Fatal("nothing parked")
+		}
+		d.take(d.w, got) // room again, and new batches before the next dispatch
+		for i := range int32(benchPartitions) {
+			d.add(t, i)
+		}
+		d.next++
+		d.dispatch(d.now, true)
+	}
+	for d.take(d.w, got) > 0 {
+		d.dispatch(d.now, true)
+	}
+	inOrder(t, got, 0, d.next)
+}
+
+// A graceful Close of a working broker sends what is parked.
+func TestShutdownDrainsParkedBatches(t *testing.T) {
+	d := newDispatchBench(t, true)
+	for range 10 {
+		d.tick(t)
+	}
+	if len(d.parked[1]) == 0 {
+		t.Fatal("nothing parked")
+	}
+	d.forceCtx, d.cfg.RetryBackoff = context.Background(), time.Millisecond
+	got := map[int32][]uint32{}
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		for j := range d.w.jobs {
+			for _, b := range j.batches {
+				got[b.tp.partition] = append(got[b.tp.partition], recordNumber(b))
+				d.complete(b, nil)
+			}
+		}
+	}()
+	d.shutdown()
+	if d.abandoned != 0 {
+		t.Errorf("abandoned %d", d.abandoned)
+	}
+	inOrder(t, got, 0, d.next)
+}
+
+// Without TLS or SCRAM a full worker queue leaves the batches in the
+// accumulator, as before.
+func TestPlainBacklogIsNotParked(t *testing.T) {
+	d := newDispatchBench(t, false)
+	const ticks = 10
+	for range ticks {
+		d.tick(t)
+		if len(d.parked) != 0 {
+			t.Fatal("plain batches parked")
+		}
+	}
+	if n, want := len(d.acc.ready), (ticks-d.cfg.JobQueue)*benchPartitions; n != want {
+		t.Errorf("%d batches in the accumulator, want %d", n, want)
+	}
+	got := map[int32][]uint32{}
+	for d.take(d.w, got) > 0 {
+		d.dispatch(d.now, true)
+	}
+	inOrder(t, got, 0, ticks)
+}
 
 // Close must count what is still held back.
 func TestBlockedBrokerBacklogIsAbandonedAtClose(t *testing.T) {
