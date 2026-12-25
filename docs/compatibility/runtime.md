@@ -109,11 +109,11 @@ Pulse가 켜지면 ingest는 Java `XLogCore`/`ProfileCore`가 `PlugInManager`를
 
 > **올리기 전에 확인한다.**
 > - 받는 쪽이 준비됐다고 확인하기 전에는 기본값(1MiB)을 유지한다. 받는 쪽이 밝힌 최대값까지만 올린다.
-> - Pulse 2.0이 받기로 한 최대는 4MiB지만 아직 구현되지 않았다(2.0 입력 topic의 상한은 4MiB + 64KiB로 만들 예정). 구현됐는지 확인한 뒤에 올린다.
+> - Pulse 2.0은 4MiB까지 받는다. **입력 topic의 `max.message.bytes`를 4259840(4MiB + 64KiB)으로 먼저 올린다.** 2.0의 준비 명령은 새 topic만 이 값으로 만들고, 이미 있는 topic은 바꾸지 않고 경고만 한다.
 > - **Pulse 1.x로 보내는 동안에는 기본값(1MiB)보다 올리지 않는다.** 압축한 조각이 64KB를 넘으면 그 요청의 상세 전체를 읽지 못할 수 있다.
 
 - **재는 방법**: record의 key·header·JSON에 batch 머리글 61byte를 더한 압축 전 크기다. 설정값과 같으면 보내고 1byte라도 넘으면 버린다. 버린 수는 `/health`의 `pulse.kafka.Dropped`와 `pulse.dispatcher.Profile.Failed`에 하나씩 들어가고, 로그에는 `record exceeds MaxRecordBytes`가 남는다.
-- **범위**: 131072(128KiB)부터 4194304(4MiB)까지다. 벗어나면 옵션 이름과 범위를 알리고 시작하지 않는다(exit 1). `--pulse-kafka-acks`처럼 Pulse 설정이 있을 때만 검사한다. 상한 4MiB는 Pulse 2.0이 받기로 한 최대다. 근거는 [pulse CONTRACT](../../internal/pulse/CONTRACT.md#최대-record-크기-go-전용)에 있다.
+- **범위**: 131072(128KiB)부터 4194304(4MiB)까지다. 벗어나면 옵션 이름과 범위를 알리고 시작하지 않는다(exit 1). `--pulse-kafka-acks`처럼 Pulse 설정이 있을 때만 검사한다. 상한 4MiB는 Pulse 2.0이 받는 최대다. 근거는 [pulse CONTRACT](../../internal/pulse/CONTRACT.md#최대-record-크기-go-전용)에 있다.
 - **함께 맞출 것**: 받는 쪽부터 차례로 올리고 이 옵션은 마지막에 올린다.
 
   | 곳 | 설정 | 맞출 값 |

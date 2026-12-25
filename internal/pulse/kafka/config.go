@@ -47,8 +47,8 @@ func ParseCompression(s string) (Compression, error) {
 //   - Lowest: the batch size. No batch of ordinary records is larger, so with
 //     any allowed value a topic that accepts MaxRecordBytes accepts every batch.
 //   - Default: Java max.request.size, which the plugin does not set.
-//   - Highest: the largest record Pulse 2.0 is to accept. Its input topics are
-//     planned with 64KiB more; this size already includes key, headers and the
+//   - Highest: the largest record Pulse 2.0 accepts. Its input topics allow
+//     64KiB more; this size already includes key, headers and the
 //     batch header. It is 1/16 of BufferBytes.
 const (
 	MinRecordLimit     = defaultBatchBytes
