@@ -81,6 +81,9 @@ func newXLogHarness(t *testing.T, loc *time.Location, now time.Time, xlogFile st
 			t.Fatal(err)
 		}
 	}
+	if err := store.Sync(); err != nil { // the XLog writer stores them (XLogWR)
+		t.Fatal(err)
+	}
 	svc, err := service.New(service.Config{Username: "synthetic", Password: "password", Location: loc, Clock: func() time.Time { return now }}, engine)
 	if err != nil {
 		t.Fatal(err)
