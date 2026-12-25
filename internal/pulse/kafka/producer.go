@@ -456,7 +456,8 @@ type worker struct {
 // On secured connections a broker that refuses logins takes one job per
 // backoff step, so its backlog can grow to DeliveryTimeout. Such batches are
 // parked, and only as many jobs are planned as the worker queue has room for.
-// A plain connection keeps the original grouping.
+// A plain connection keeps the original grouping, except that a batch does not
+// overtake one of its partition that is larger than MaxRequestBytes.
 func (p *Producer) dispatch(now time.Time, final bool) time.Time {
 	flush := final || p.flush.Swap(false)
 	ready, next := p.acc.collect(now, p.cfg.Linger, flush)
@@ -472,10 +473,11 @@ func (p *Producer) dispatch(now time.Time, final bool) time.Time {
 		w    *worker
 		addr string
 		jobs []*job
-		// secured only: room is how many jobs the worker queue takes (this
-		// goroutine is its only sender, so it cannot shrink meanwhile); from
+		// room (secured only) is how many jobs the worker queue takes (this
+		// goroutine is its only sender, so it cannot shrink meanwhile). from
 		// is the first job a partition's next batch may join, which keeps the
-		// partition in order.
+		// partition in order; a plain connection sets it only after a batch
+		// above MaxRequestBytes, which needs a raised MaxRecordBytes.
 		room int
 		from map[topicPartition]int
 	}
@@ -495,9 +497,8 @@ func (p *Producer) dispatch(now time.Time, final bool) time.Time {
 		}
 		pl := plans[node]
 		if pl == nil {
-			pl = &plan{w: p.workerFor(node), addr: addr}
+			pl = &plan{w: p.workerFor(node), addr: addr, from: make(map[topicPartition]int)}
 			if secured {
-				pl.from = make(map[topicPartition]int)
 				if len(p.parked[node]) == 0 { // else older batches go first
 					pl.room = cap(pl.w.jobs) - len(pl.w.jobs)
 				}
@@ -520,7 +521,7 @@ func (p *Producer) dispatch(now time.Time, final bool) time.Time {
 		default:
 			pl.jobs = append(pl.jobs, &job{addr: addr, batches: []*batch{b}})
 		}
-		if secured {
+		if secured || b.encodedSize() > p.cfg.MaxRequestBytes {
 			pl.from[b.tp] = at + 1
 		}
 	}

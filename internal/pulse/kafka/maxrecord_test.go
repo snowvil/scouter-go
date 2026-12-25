@@ -177,6 +177,83 @@ func TestLargeRecordTravelsAlone(t *testing.T) {
 	}
 }
 
+// A record that follows a large one on its partition must not take a free place
+// in an earlier request. Without a large record a plain connection keeps the
+// grouping it always had.
+func TestLargeRecordKeepsPartitionOrder(t *testing.T) {
+	for _, secured := range []bool{false, true} {
+		d := newDispatchBench(t, secured)
+		d.cfg.MaxRecordBytes = 3 << 20
+		add := func(partition int32, n uint32, size int) {
+			t.Helper()
+			rec := recordOfSize(t, partition, size)
+			binary.BigEndian.PutUint32(rec.Value[len(rec.Value)-4:], n)
+			// recordNumber reads the end of the value when there are no headers.
+			rec.Headers = nil
+			if _, err := d.acc.add(rec, d.now, &d.cfg); err != nil {
+				t.Fatal(err)
+			}
+			sealed, _ := d.acc.collect(d.now, 0, true)
+			d.acc.requeue(sealed)
+		}
+		add(1, 0, 1000)
+		add(0, 0, 3<<20) // leaves room next to partition 1
+		add(0, 1, 1000)
+		add(0, 2, 2<<20)
+		add(0, 3, 1000)
+		add(1, 1, 1000)
+		got := map[int32][]uint32{}
+		d.dispatch(d.now, true)
+		for d.take(d.w, got) > 0 {
+			d.dispatch(d.now, true)
+		}
+		if !slices.Equal(got[0], []uint32{0, 1, 2, 3}) || !slices.Equal(got[1], []uint32{0, 1}) {
+			t.Errorf("secured=%t: order %v", secured, got)
+		}
+	}
+}
+
+// With acks=0 a refusal is invisible: the record counts as sent, nothing is
+// reported, and the broker only closes the connection. Later records arrive
+// again once the producer has noticed.
+func TestRefusedLargeRecordIsSilentWithoutAcks(t *testing.T) {
+	view := newView()
+	view.setLeader("t", 0, 1)
+	b := startFakeBroker(t, view, 1)
+	b.produceSize = func(_ int32, size int) int16 {
+		if size > 1<<20 {
+			return 10 // MESSAGE_TOO_LARGE
+		}
+		return 0
+	}
+	var log errorLog
+	cfg := testConfig(view, &log)
+	cfg.MaxRecordBytes = 3 << 20
+	p := mustProducer(t, cfg)
+	small := Record{Topic: "t", Value: []byte("small")}
+	enqueue(t, p, small)
+	flush(t, p)
+	waitRecords(t, b, 1)
+	enqueue(t, p, recordOfSize(t, 0, 2<<20))
+	flush(t, p)
+	if s := p.Stats(); s.SentRecords != 2 || s.Failed != 0 || s.Dropped != 0 || len(log.events) != 0 {
+		t.Fatalf("stats %+v errors %+v", s, log.events)
+	}
+	waitUntil(t, 5*time.Second, "delivery after the refusal", func() bool {
+		enqueue(t, p, small)
+		flush(t, p)
+		return len(b.records()) > 1
+	})
+	for _, r := range b.records() {
+		if string(r.value) != "small" {
+			t.Fatal("the refused record was stored")
+		}
+	}
+	if s := p.Stats(); s.Reconnects != 2 {
+		t.Fatalf("stats %+v", s)
+	}
+}
+
 // Records before and after a large one on the same partition never share its
 // batch, so a refusal (acks=1) fails the large record and nothing else.
 func TestRefusedLargeRecordFailsAlone(t *testing.T) {
@@ -224,7 +301,7 @@ func TestLargeRecordsStayWithinBuffer(t *testing.T) {
 	d := newDispatchBench(t, false)
 	d.cfg.MaxRecordBytes = MaxRecordLimit
 	n := 0
-	for ; n < 10; n++ {
+	for ; n < 20; n++ {
 		if _, err := d.acc.add(recordOfSize(t, int32(n), MaxRecordLimit), time.Now(), &d.cfg); err != nil {
 			if !errors.Is(err, ErrBufferFull) {
 				t.Fatal(err)
@@ -232,7 +309,7 @@ func TestLargeRecordsStayWithinBuffer(t *testing.T) {
 			break
 		}
 	}
-	if _, held := d.acc.pending(); n != 4 || held != 64<<20 {
+	if _, held := d.acc.pending(); n != 16 || held != 64<<20 {
 		t.Fatalf("%d records, %d bytes held", n, held)
 	}
 }

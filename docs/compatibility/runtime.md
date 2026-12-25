@@ -45,7 +45,7 @@ make build
 | `--scouter-http`, `--scouter-http-check-allow-ips`, `--scouter-http-allow-ips`, `--scouter-http-auth-ip-header`, `--scouter-http-gzip`, `--log-keep-days` | 없음(꺼짐)/false/Java 기본 localhost 목록/없음/true/31. 원본 servlet은 IP 검사를 하지 않으므로 허용 목록 검사는 Go 전용 opt-in이다(`--scouter-http-allow-ips`를 주면 자동으로 켜짐). Java `HttpServer`의 `/counter/*`, `/register/*`, `/telegraf/*` servlet을 별도 listener로 연다. `scouter.conf`의 `net_http_server_enabled`/`net_http_port`(0.0.0.0 바인딩), `net_http_api_allow_ips`, `net_http_api_auth_ip_header_key`, `net_http_api_gzip_enabled`, `log_keep_days`가 flag가 없을 때 같은 값을 채우고, Telegraf XML의 `enabled=true`는 Java처럼 HTTP 서버를 켠다(로그로 알림). 허용 IP 판정(켠 경우)은 TCP peer(또는 지정 header)로 하며 `X-Forwarded-For`는 ObjectPack address에만 쓴다. Telegraf 매핑은 conf/XML 변경 시 재합성된다. `/health`에 `scouterHttp` 통계가 나온다([httpapi CONTRACT](../../internal/httpapi/CONTRACT.md), [telegraf CONTRACT](../../internal/telegraf/CONTRACT.md)) |
 | `--pulse-conf` | 없음(꺼짐). Java scouter.conf 형식 파일의 `ext_plugin_pulse_*`/`plugin_pulse_kafka_topic_partition_count` 키로 내장 Pulse Kafka stream을 켠다([pulse-contract](pulse-contract.md)) |
 | `--pulse-kafka-acks` | 0(plugin 계약), 1/-1 선택 가능 |
-| `--pulse-kafka-max-record-bytes` | 1048576(plugin과 같은 1MiB). Go 전용. Pulse가 보내는 Kafka record 하나의 최대 크기(압축 전 byte, 131072..16777216). 넘으면 나누거나 자르지 않고 버리고 센다. 올리기 전에 아래 [Pulse 최대 record 크기](#pulse-최대-record-크기)를 확인한다 |
+| `--pulse-kafka-max-record-bytes` | 1048576(plugin과 같은 1MiB). Go 전용. Pulse가 보내는 Kafka record 하나의 최대 크기(압축 전 byte, 131072..4194304). 넘으면 나누거나 자르지 않고 버리고 센다. 올리기 전에 아래 [Pulse 최대 record 크기](#pulse-최대-record-크기)를 확인한다 |
 | `--pulse-kafka-tls` | false(평문 TCP). Go 전용. Kafka broker 연결에 TLS 1.2 이상을 쓴다. 인증서 체인과 호스트 이름을 항상 검증한다. 아래 [Pulse Kafka TLS와 SCRAM](#pulse-kafka-tls와-scram) |
 | `--pulse-kafka-tls-ca-file` | 없음(시스템 신뢰 저장소). broker 인증서를 서명한 CA의 PEM 파일. 주면 시스템 신뢰 저장소를 **대체**한다. `--pulse-kafka-tls`가 필요하다 |
 | `--pulse-kafka-sasl-username` | 없음(인증 안 함). 주면 SASL/SCRAM-SHA-512로 로그인한다. 비밀번호가 필요하다 |
@@ -108,11 +108,12 @@ Pulse가 켜지면 ingest는 Java `XLogCore`/`ProfileCore`가 `PlugInManager`를
 요청 상세(profile) 한 조각은 Kafka record 하나로 보낸다. SQL이 길거나 단계가 많으면 1MiB를 넘을 수 있고, 넘은 record는 버려진다. `--pulse-kafka-max-record-bytes`로 이 최대 크기를 정한다. 큰 record도 나누지 않고 하나로 보낸다.
 
 > **올리기 전에 확인한다.**
-> - 받는 쪽이 준비되기 전에는 올리지 않는다. 받는 쪽이 밝힌 최대값까지만 올린다.
+> - 받는 쪽이 준비됐다고 확인하기 전에는 기본값(1MiB)을 유지한다. 받는 쪽이 밝힌 최대값까지만 올린다.
+> - Pulse 2.0이 받기로 한 최대는 4MiB지만 아직 구현되지 않았다(2.0 입력 topic의 상한은 4MiB + 64KiB로 만들 예정). 구현됐는지 확인한 뒤에 올린다.
 > - **Pulse 1.x로 보내는 동안에는 기본값(1MiB)보다 올리지 않는다.** 압축한 조각이 64KB를 넘으면 그 요청의 상세 전체를 읽지 못할 수 있다.
 
 - **재는 방법**: record의 key·header·JSON에 batch 머리글 61byte를 더한 압축 전 크기다. 설정값과 같으면 보내고 1byte라도 넘으면 버린다. 버린 수는 `/health`의 `pulse.kafka.Dropped`와 `pulse.dispatcher.Profile.Failed`에 하나씩 들어가고, 로그에는 `record exceeds MaxRecordBytes`가 남는다.
-- **범위**: 131072(128KiB)부터 16777216(16MiB)까지다. 벗어나면 옵션 이름과 범위를 알리고 시작하지 않는다(exit 1). `--pulse-kafka-acks`처럼 Pulse 설정이 있을 때만 검사한다. 상한은 Go 서버의 버퍼에서 정한 값이며 받는 쪽이 받을 수 있다는 뜻이 아니다. 근거는 [pulse CONTRACT](../../internal/pulse/CONTRACT.md#최대-record-크기-go-전용)에 있다.
+- **범위**: 131072(128KiB)부터 4194304(4MiB)까지다. 벗어나면 옵션 이름과 범위를 알리고 시작하지 않는다(exit 1). `--pulse-kafka-acks`처럼 Pulse 설정이 있을 때만 검사한다. 상한 4MiB는 Pulse 2.0이 받기로 한 최대다. 근거는 [pulse CONTRACT](../../internal/pulse/CONTRACT.md#최대-record-크기-go-전용)에 있다.
 - **함께 맞출 것**: 받는 쪽부터 차례로 올리고 이 옵션은 마지막에 올린다.
 
   | 곳 | 설정 | 맞출 값 |
@@ -132,9 +133,9 @@ Pulse가 켜지면 ingest는 Java `XLogCore`/`ProfileCore`가 `PlugInManager`를
 
   그래서 값을 올릴 때는 `--pulse-kafka-acks=1`을 권장한다. topic 상한을 4MiB로 맞춘 경우에는 네 조합 모두 401건이 온전히 도착했다.
 - **시작 로그**: 기본값이 아니면 정한 크기를 한 줄 남긴다. 기본값보다 크면 위에서 맞출 것을 `WARNING`으로 알리고, `acks=0`이면 조용히 사라질 수 있다는 `WARNING`을 하나 더 남긴다. broker의 설정을 조회해 비교하지는 않는다.
-- **보통 record**: 값을 올려도 작은 record의 묶음은 그대로다(batch 128KiB, 요청 1MiB). 1MiB를 넘는 record는 다른 record와 batch도 요청도 함께 쓰지 않는다.
-- **메모리**: 큰 record도 전송 버퍼 64MiB(`BufferBytes`) 안에서만 쌓이고, 차면 새 record를 버린다. 16MiB record라면 4건이다. 이와 별도로 변환 worker와 broker 연결이 큰 record의 복사본을 몇 개 더 든다.
-- **전송 시간**: record 하나를 `ext_plugin_pulse_kafka_produce_timeout`(기본 5초) 안에 보내야 한다. 느린 네트워크에서는 함께 고려한다.
+- **보통 record**: 값을 올려도 작은 record의 묶음은 그대로다(batch 128KiB, 요청 1MiB). 1MiB를 넘는 record는 다른 record와 batch도 요청도 함께 쓰지 않고, 같은 partition에서 뒤에 온 record가 앞지르지 않는다.
+- **메모리**: 큰 record도 전송 버퍼 64MiB(`BufferBytes`) 안에서만 쌓이고, 차면 새 record를 버린다. 4MiB record라면 16건이다. 이 버퍼 밖에서 producer에 하나, broker 연결마다 하나씩 가장 컸던 record만 한 작업 공간이 남고 줄지 않는다. 대략 (1 + broker 수) × 가장 큰 record이고, 전송 중에는 연결마다 요청 버퍼가 하나 더 든다. 변환 worker의 JSON은 따로다.
+- **전송 시간**: record 하나를 `ext_plugin_pulse_kafka_produce_timeout`(기본 5초) 안에 보내야 한다. broker 연결마다 요청을 하나씩 보내므로, 큰 record가 오래 걸리면 뒤에서 기다리던 다른 record도 전송 기한(이 값 + 100ms)을 넘겨 `produce.expired`로 `Failed`가 될 수 있다. 느린 네트워크에서는 함께 고려한다.
 - **Java plugin**: 1MiB로 고정이고 바꾸는 설정이 없다. plugin으로 되돌리면 1MiB를 넘는 record는 다시 버려진다.
 - **Scouter Agent의 `profile_step_max_count`**: Agent가 한 번에 보내는 단계 수의 상한이지 byte 상한이 아니다. 줄이면 조각이 대체로 작아지지만 크기를 보장하지 않는다. 단계 하나가 크면 그대로 넘는다.
 

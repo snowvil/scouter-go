@@ -22,17 +22,23 @@ func TestPulseMaxRecordStartup(t *testing.T) {
 		{"not given", nil, 0, []string{"pulse enabled:"}, []string{size, topic, silent}},
 		{"default", []string{flag + "=1048576"}, 0, []string{"pulse enabled:"}, []string{size, topic, silent}},
 		{"lowest", []string{flag + "=131072"}, 0, []string{size + " 131072 bytes"}, []string{topic, silent}},
-		{"highest", []string{flag + "=16777216"}, 0, []string{size + " 16777216 bytes", topic, silent}, nil},
+		{"highest", []string{flag + "=4194304"}, 0, []string{size + " 4194304 bytes", topic, silent}, nil},
 		{"raised acks 1", []string{flag + "=1048577", "--pulse-kafka-acks=1"}, 0, []string{size + " 1048577 bytes", topic}, []string{silent}},
-		{"too small", []string{flag + "=131071"}, 1, []string{flag + ": ", "131071 is outside 131072..16777216"}, []string{"pulse enabled:"}},
-		{"too large", []string{flag + "=16777217"}, 1, []string{flag + ": ", "16777217 is outside"}, []string{"pulse enabled:"}},
+		{"too small", []string{flag + "=131071"}, 1, []string{flag + ": ", "131071 is outside 131072..4194304"}, []string{"pulse enabled:"}},
+		{"too large", []string{flag + "=4194305"}, 1, []string{flag + ": ", "4194305 is outside"}, []string{"pulse enabled:"}},
 		{"zero", []string{flag + "=0"}, 1, []string{flag + ": "}, []string{"pulse enabled:"}},
 		{"negative", []string{flag + "=-1"}, 1, []string{flag + ": "}, []string{"pulse enabled:"}},
+		{"scouter.conf", []string{"-conf", conf, flag + "=1048577"}, 0, []string{"pulse enabled:", size + " 1048577 bytes", topic, silent}, nil},
+		{"scouter.conf too large", []string{"-conf", conf, flag + "=4194305"}, 1, []string{"4194305 is outside"}, []string{"pulse enabled:"}},
 		{"unit", []string{flag + "=4MiB"}, 2, []string{"invalid value"}, []string{"pulse enabled:"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			s := startServer(t, t.TempDir(), nil, append([]string{"-pulse-conf", conf}, tc.args...)...)
+			args := tc.args
+			if len(args) == 0 || args[0] != "-conf" { // else scouter.conf turns Pulse on
+				args = append([]string{"-pulse-conf", conf}, args...)
+			}
+			s := startServer(t, t.TempDir(), nil, args...)
 			if tc.exit == 0 {
 				s.exitFile()
 				s.cmd.Process.Signal(syscall.SIGTERM)

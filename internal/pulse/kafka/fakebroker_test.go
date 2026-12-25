@@ -228,6 +228,8 @@ func (v *clusterView) setLeader(topic string, partition, node int32) {
 	v.leaders[topicPartition{topic, partition}] = node
 }
 
+var errRefused = errors.New("refused with acks=0")
+
 type fakeBroker struct {
 	t        testing.TB
 	node     int32
@@ -239,8 +241,10 @@ type fakeBroker struct {
 	// hooks (set before traffic; read under mu)
 	mu           sync.Mutex
 	produceError func(topic string, partition int32, corr int32) int16
-	produceSize  func(corr int32, size int) int16 // error code by batch size on the wire
-	metadataMode int                              // 0 normal, 1 oversized size prefix, 2 truncated body, 3 wrong correlation
+	// produceSize is an error code by batch size on the wire. With acks=0 the
+	// connection is closed instead, as a real broker does.
+	produceSize  func(corr int32, size int) int16
+	metadataMode int // 0 normal, 1 oversized size prefix, 2 truncated body, 3 wrong correlation
 	conns        map[net.Conn]struct{}
 	received     []received
 	requests     map[int16]int
@@ -363,7 +367,7 @@ func (b *fakeBroker) serve(c net.Conn) {
 			return
 		}
 		size := int32(binary.BigEndian.Uint32(head[:]))
-		if size < 8 || size > 32<<20 {
+		if size < 8 || size > 16<<20 {
 			b.t.Errorf("fake broker %d: bad request size %d", b.node, size)
 			return
 		}
@@ -405,6 +409,9 @@ func (b *fakeBroker) serve(c net.Conn) {
 			}
 		}
 		resp, err := b.handle(api, version, corr, d)
+		if errors.Is(err, errRefused) {
+			return
+		}
 		if err != nil {
 			b.t.Errorf("fake broker %d: api %d v%d: %v", b.node, api, version, err)
 			return
@@ -680,6 +687,7 @@ func (b *fakeBroker) handleProduce(version int16, corr int32, d *decoder) ([]byt
 		parts []partResp
 	}
 	var responses []topicResp
+	refused := false
 	for range nt {
 		name, err := d.strF(flex)
 		if err != nil {
@@ -737,6 +745,7 @@ func (b *fakeBroker) handleProduce(version int16, corr int32, d *decoder) ([]byt
 			}
 			if code == 0 && b.produceSize != nil {
 				code = b.produceSize(corr, size)
+				refused = refused || code != 0
 			}
 			if code == 0 {
 				for _, r := range recs {
@@ -759,6 +768,9 @@ func (b *fakeBroker) handleProduce(version int16, corr int32, d *decoder) ([]byt
 		return nil, err
 	}
 	if acks == 0 {
+		if refused {
+			return nil, errRefused
+		}
 		return nil, nil
 	}
 	unknown := b.unknownTags

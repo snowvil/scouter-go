@@ -1,12 +1,17 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
+	"net"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -388,6 +393,138 @@ func TestPulseDropEventRetriedWhenEventQueueFull(t *testing.T) {
 	}
 	close(sink.release)
 	released = true
+}
+
+// securityProbe accepts Kafka connections, with or without TLS, and reports
+// how each one starts: "plain" or "tls", then "open" when the client asks for
+// metadata without a login, or the user name line of its SCRAM login.
+func securityProbe(t *testing.T, cert *tls.Config) (string, <-chan string) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	seen := make(chan string, 16)
+	serve := func(raw net.Conn) {
+		defer raw.Close()
+		in := bufio.NewReader(raw)
+		first, err := in.Peek(1)
+		if err != nil {
+			return
+		}
+		var conn io.ReadWriter = struct {
+			io.Reader
+			io.Writer
+		}{in, raw}
+		how := "plain "
+		if first[0] == 0x16 { // TLS handshake record
+			how = "tls "
+			conn = tls.Server(peekedConn{raw, in}, cert)
+		}
+		for {
+			var size uint32
+			if binary.Read(conn, binary.BigEndian, &size) != nil || size < 8 || size > 1<<16 {
+				return
+			}
+			req := make([]byte, size)
+			if _, err := io.ReadFull(conn, req); err != nil {
+				return
+			}
+			var body []byte
+			switch api, version := binary.BigEndian.Uint16(req), binary.BigEndian.Uint16(req[2:]); api {
+			case 18: // ApiVersions: only v0 is known
+				code := uint16(0)
+				if version > 0 {
+					code = 35
+				}
+				body = binary.BigEndian.AppendUint16(nil, code)
+				ranges := []uint16{0, 3, 12, 3, 0, 13, 17, 0, 1, 18, 0, 0, 36, 0, 0}
+				body = binary.BigEndian.AppendUint32(body, uint32(len(ranges)/3))
+				for _, v := range ranges {
+					body = binary.BigEndian.AppendUint16(body, v)
+				}
+			case 17: // SaslHandshake
+				const mechanism = "SCRAM-SHA-512"
+				body = []byte{0, 0, 0, 0, 0, 1, 0, byte(len(mechanism))}
+				body = append(body, mechanism...)
+			case 36: // SaslAuthenticate: n,,n=<user>,r=<nonce>
+				if _, login, ok := bytes.Cut(req, []byte("n,,")); ok {
+					user, _, _ := bytes.Cut(login, []byte(",r="))
+					seen <- how + string(user)
+				}
+				return
+			default:
+				seen <- how + "open"
+				return
+			}
+			out := binary.BigEndian.AppendUint32(nil, uint32(4+len(body)))
+			out = append(append(out, req[4:8]...), body...)
+			if _, err := conn.Write(out); err != nil {
+				return
+			}
+		}
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go serve(c)
+		}
+	}()
+	return ln.Addr().String(), seen
+}
+
+type peekedConn struct {
+	net.Conn
+	r io.Reader
+}
+
+func (c peekedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+
+// The Kafka security settings reach the connections of the producer: losing
+// them on the way would send records and logins over a plain connection.
+func TestPulseSecurityReachesProducer(t *testing.T) {
+	web := httptest.NewTLSServer(nil) // only for its certificate for 127.0.0.1
+	defer web.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(web.Certificate())
+	account := &kafka.SCRAM{Username: "pulse-user", Password: "not-a-real-password"}
+	for _, tc := range []struct {
+		security *PulseSecurity
+		want     string
+	}{
+		{nil, "plain open"},
+		{&PulseSecurity{TLS: true, RootCAs: roots}, "tls open"},
+		{&PulseSecurity{SCRAM: account}, "plain n=pulse-user"},
+		{&PulseSecurity{TLS: true, RootCAs: roots, SCRAM: account}, "tls n=pulse-user"},
+	} {
+		addr, seen := securityProbe(t, &tls.Config{Certificates: web.TLS.Certificates})
+		conf, err := pulse.ParseJavaConfig(map[string]string{pulse.KeyKafkaServers: addr})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sink, producer, err := newPulseSink(conf, &PulseConfig{Security: tc.security}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = sink.Enqueue(context.Background(), pulse.Record{Topic: "t", Value: []byte("v")}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case got := <-seen:
+			if got != tc.want {
+				t.Errorf("connection starts %q, want %q", got, tc.want)
+			}
+		case <-time.After(20 * time.Second):
+			t.Errorf("no usable connection, want %q", tc.want)
+		}
+		ended, cancel := context.WithCancel(context.Background())
+		cancel()
+		producer.Close(ended)
+	}
 }
 
 // The record limit reaches the producer with and without Kafka security; not

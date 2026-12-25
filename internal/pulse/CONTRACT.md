@@ -43,9 +43,9 @@ Kafka producer(`internal/pulse/kafka`)와 server flag/stat 연결은 이 패키�
 |---|---|
 | 기본 | `MaxRecordBytes` 1MiB(Java `max.request.size` 기본값). 값을 주지 않으면 바이트·묶음·요청·계수·오류가 이 옵션이 없을 때와 같다 |
 | 초과 | `ErrRecordTooLarge`로 record 전체를 거절하고 `Dropped`로 센다. 나누거나 자르지 않는다 |
-| 요청 묶음 | `MaxRequestBytes`는 1MiB 그대로 두어 보통 batch의 묶음을 바꾸지 않는다. 이보다 큰 batch는 혼자 한 요청이 된다. 128KiB(`BatchBytes`)를 넘는 record는 원래 혼자 한 batch이므로, 거절돼도 같은 batch로 잃는 record가 없다. 평문에서는 뒤에 온 작은 batch가 앞선 요청의 빈자리에 들어가 큰 record보다 먼저 갈 수 있다(기존 묶음 규칙과 같음) |
+| 요청 묶음 | `MaxRequestBytes`는 1MiB 그대로 두어 보통 batch의 묶음을 바꾸지 않는다. 이보다 큰 batch는 혼자 한 요청이 된다. 128KiB(`BatchBytes`)를 넘는 record는 원래 혼자 한 batch이므로, 거절돼도 같은 batch로 잃는 record가 없다. 같은 partition의 뒤 batch는 이 요청보다 먼저 가지 않는다(평문과 보안 연결 모두). 1MiB 이하 batch끼리의 평문 순서는 기존 규칙 그대로다 |
 | 아래 한계 128KiB | `BatchBytes`와 같다. 이보다 작으면 보통 record를 모은 batch가 설정값을 넘을 수 있어, topic 상한을 설정값에 맞춰도 거절될 수 있다 |
-| 위 한계 16MiB | `BufferBytes` 64MiB의 1/4이라 큰 record 하나가 버퍼를 독차지하지 않고, 재조립한 UDP pack의 상한 8MiB의 2배라 단계를 본문과 Base64로 두 번 싣는 JSON의 몫을 둔다. dictionary 문자열은 pack 크기와 무관하게 더해지므로 모든 profile이 들어간다는 보장은 아니다. dispatcher의 profile queue 64MiB는 변환 전 pack을 세므로 이 값과 직접 관계가 없다. 상수 `kafka.MaxRecordLimit` 한 곳에서 바꾼다 |
+| 위 한계 4MiB(4194304) | Pulse 2.0이 받기로 한 최대다. 2.0 입력 topic의 상한은 4MiB + 64KiB로 만들 예정이고, 이 값은 key·header·batch 머리글까지 더한 크기라 그 안에 들어간다. `BufferBytes` 64MiB의 1/16이라 큰 record 하나가 버퍼를 독차지하지 않는다. 변환 전 profile도 최대 4MiB지만(아래 "queue byte 상한") JSON은 단계를 본문과 Base64로 두 번 싣고 dictionary 문자열을 더해 이보다 커지므로, 모든 profile이 들어간다는 뜻은 아니다. 상수 `kafka.MaxRecordLimit` 한 곳에서 바꾼다 |
 
 ### TLS와 SCRAM-SHA-512 (Go 전용, 기본 꺼짐)
 
