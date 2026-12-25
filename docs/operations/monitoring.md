@@ -50,7 +50,10 @@ Go 서버가 정상인지, 손실이나 자원 포화가 생겼는지 판단하�
 | `maintenance.counterNamesLimited` | 날짜별 realtime counter 이름 사전이 새 이름 상한(65,536)에 닿아 새 이름의 값만 저장하지 않았다(기존 이름은 계속 저장). Telegraf tag처럼 이름이 계속 늘어나는 입력을 확인한다 |
 | `ingest.TextDivsLimited` | 원본에 없는 text 분류가 상한(새 분류 64개)에 걸려 저장되지 않았다. 잘못된 Agent나 비정상 송신을 의심한다 |
 | `ingest.StoreWritesHeldInline` | 저장 queue가 막혀 수집 lock 안에서 대기했다 |
-| `ingest.ServiceTextSkipped`, `textCache.Slowdowns`, `textCache.Unanswered` | service text를 제때(50ms) 읽지 못해 XLog를 group 없이 저장했다(XLog·profile·Pulse 전송은 정상). 저장소 잠금이나 디스크가 느리다는 신호다. 로그 `GO-TEXT`가 같이 남는다. 주기적으로(예: 매시 같은 분) 나타나면 호스트가 page cache를 비우는 작업이나 대량 읽기 작업을 의심한다 |
+| `ingest.ServiceTextSkipped`, `textCache.Slowdowns`, `textCache.Unanswered` | service text를 제때(50ms) 읽지 못해 XLog를 group 없이 저장했다. XLog와 profile은 저장된다. Pulse는 이름을 따로 다시 조회하므로 이 지연만으로 전송이 빠지지는 않지만, 그때까지 이름(TextPack)이 도착하지 않았으면 그 요청이나 상세를 보내지 않고 `pulse.dispatcher.{XLog,Profile}.ServiceTextMissing`으로 센다. 이 값이 0이어도 그런 제외는 생길 수 있다. 저장소 잠금이나 디스크가 느리다는 신호다. 로그 `GO-TEXT`가 같이 남는다. 주기적으로(예: 매시 같은 분) 나타나면 호스트가 page cache를 비우는 작업이나 대량 읽기 작업을 의심한다 |
+| `pulse.dispatcher.{XLog,Profile}.Filtered`, `FilteredByStage` | Pulse로 보내지 않은 수. 배열 순서는 0 앱 이름 추출 실패(object 이름 없음 포함), 1 제외 앱, 2 HTTP 상태, 3 확장자 제외 또는 서비스 이름 없음, 4 Spring URI, 5 HTTP 상태로 제외된 요청의 상세다. 0이 평소보다 늘면 이름 유실(`udp.Rejected`)과 Agent의 text 재전송을 확인한다 |
+| `pulse.dispatcher.{XLog,Profile}.ServiceTextMissing` | `FilteredByStage` 3 가운데 서비스 이름을 못 찾아 보내지 않은 수. 다시 보내지 않는다(원본과 같다). Agent는 새 서비스 이름을 XLog보다 늦게 보낼 수 있어 새 서비스의 첫 요청에서 조금씩 늘 수 있다. 계속 늘면 이름 유실(`udp.Rejected`)과 Agent의 text 재전송을 확인한다. `ext_plugin_pulse_debug`가 켜져 있으면 로그 `service text missing hash=<hash>`가 남는다(1초에 1건까지라 건수는 이 값으로 본다) |
+| `pulse.dispatcher.{XLog,Profile}.TextMissing` | `Sent` 가운데 다른 이름을 못 찾은 채 보낸 record 수. XLog는 스레드 이름이나 오류 문장이 `null`이고, Profile은 SQL·메서드 등이 `**unlabeled**:<종류>:<hash>`다. 한 record에 여럿이 비어도 1로 센다 |
 | `textCache.Evicted`, `textCache.FileReads` | text 읽기 cache가 상한(`MaxBytes`, `go_text_cache_mb`)에 닿아 내보낸 수, 파일에서 읽은 수. 둘이 함께 계속 늘면 cache가 작다 |
 | `tagCount.CacheLimited` | tag count top100 재구성이 크기 상한에 닿아 그만둔 경로 수(날짜·objType). 그 날짜의 top100은 마지막 성공 내용으로 남고 count 기록은 계속된다 |
 | `tcp.AcceptRetries` | accept 실패(EMFILE 등) 재시도 |

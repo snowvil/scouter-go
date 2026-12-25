@@ -115,6 +115,89 @@ func TestRuntimePulseStream(t *testing.T) {
 	}
 }
 
+// An XLog processed before its service TextPack is not sent and never retried
+// (as in the original), but it is counted apart from the extension exclusion
+// in /health and the shutdown report. The next XLog of the service is sent.
+func TestRuntimePulseCountsXLogAheadOfServiceText(t *testing.T) {
+	sink := &memorySink{}
+	original := newPulseSink
+	newPulseSink = func(pulse.Config, int16, func(kafka.ErrorEvent)) (pulse.Sink, *kafka.Producer, error) {
+		return sink, nil, nil
+	}
+	defer func() { newPulseSink = original }()
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	defer log.SetOutput(os.Stderr)
+	r, err := Open(Config{Directory: t.TempDir(), Location: time.UTC, UDP: "127.0.0.1:0", TCP: "127.0.0.1:0", Username: "admin", Password: "admin", CounterXML: []byte("<Counters/>"),
+		Pulse: &PulseConfig{Values: map[string]string{pulse.KeyKafkaServers: "127.0.0.1:1", pulse.KeyDebug: "true"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	const obj, svc = int32(4242), int32(-777)
+	accept := func(p protocol.Pack) {
+		t.Helper()
+		if err := r.engine.Accept(context.Background(), p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	xlog := func(txid int64) *protocol.XLogPack {
+		return &protocol.XLogPack{EndTime: time.Now().UnixMilli(), ObjHash: obj, Service: svc, TxID: txid, Elapsed: 12}
+	}
+	stats := func() pulse.QueueStats { return r.pulse.dispatcher.Stats().XLog }
+	waitDone := func(n uint64) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); stats().Sent+stats().Filtered < n; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("stats %+v", stats())
+			}
+		}
+	}
+	accept(&protocol.TextPack{XType: "object", Hash: obj, Text: "host/instance/pulse-app@node-1"})
+	accept(xlog(1))
+	waitDone(1)
+	accept(&protocol.TextPack{XType: "service", Hash: svc, Text: "GET /pulse/<id>"})
+	accept(xlog(2))
+	waitDone(2)
+
+	sink.mu.Lock()
+	records := append([]pulse.Record(nil), sink.records...)
+	sink.mu.Unlock()
+	if len(records) != 1 || binary.BigEndian.Uint64(records[0].Key) != 2 {
+		t.Fatalf("records %+v", records)
+	}
+	rec := httptest.NewRecorder()
+	r.healthHandler(rec, httptest.NewRequest("GET", "/health", nil))
+	var health struct {
+		Pulse struct {
+			Dispatcher struct {
+				XLog map[string]any
+			} `json:"dispatcher"`
+		} `json:"pulse"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &health); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]float64{"Sent": 1, "Filtered": 1, "ServiceTextMissing": 1, "TextMissing": 0} {
+		if got, ok := health.Pulse.Dispatcher.XLog[key].(float64); !ok || got != want {
+			t.Errorf("/health %s = %v, want %v", key, health.Pulse.Dispatcher.XLog[key], want)
+		}
+	}
+	r.pulse.logEvent()
+	if out := logs.String(); !strings.Contains(out, `pulse xlog-meta transaction-extension txid=1: "service text missing hash=-777"`) {
+		t.Errorf("filter log:\n%s", out)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if r.pulseReport == nil {
+		t.Fatal("no shutdown report")
+	}
+	if !strings.Contains(*r.pulseReport, "ServiceTextMissing:1 TextMissing:0") {
+		t.Errorf("shutdown report %s", *r.pulseReport)
+	}
+}
+
 // ext_plugin_pulse_enable=false keeps the stream off even with a config file.
 func TestRuntimePulseDisabledByKey(t *testing.T) {
 	root := t.TempDir()

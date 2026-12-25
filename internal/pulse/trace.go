@@ -110,6 +110,12 @@ func ConvertXLog(ctx context.Context, lookup TextLookup, loc *time.Location, p *
 	return t, nil
 }
 
+// textMissing reports whether the thread name or error text is null because
+// its hash was not found. Hash 0 means the Agent had none.
+func (t *Trace) textMissing() bool {
+	return t.ThreadDictID != 0 && t.ThreadDictContent == nil || t.ErrorDictID != 0 && t.ErrorDictContent == nil
+}
+
 // Rebase applies the plugin transaction rebase and recomputes the Scouter hash.
 // The Java code would throw on a null content; callers exclude null first.
 func (t *Trace) Rebase(cond RebaseCondition) {

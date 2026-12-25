@@ -114,7 +114,11 @@ func (s FilterStage) String() string {
 // Pending is the current queue length. PendingBytes is the estimated memory of
 // the accepted tasks not yet finished (queued plus being processed), bounded
 // by MaxPendingBytes; DroppedByBytes is the part of Dropped rejected by that
-// byte bound rather than by the task count.
+// byte bound rather than by the task count. ServiceTextMissing is the part of
+// FilteredByStage[FilterTransactionExtension] whose service text was not found
+// (rather than an excluded extension). TextMissing is the part of Sent that
+// left without some other text: a null thread name or error text, or a step
+// value "**unlabeled**:<type>:<hash>".
 type QueueStats struct {
 	Enqueued, Dropped, Sent, Failed, Errors, ShutdownDiscarded uint64
 	Filtered                                                   uint64
@@ -122,6 +126,7 @@ type QueueStats struct {
 	Pending                                                    int
 	PendingBytes, MaxPendingBytes                              int64
 	DroppedByBytes                                             uint64
+	ServiceTextMissing, TextMissing                            uint64
 }
 
 type Stats struct {
@@ -132,13 +137,14 @@ type Stats struct {
 type queueCounters struct {
 	enqueued, dropped, sent, failed, errors, shutdownDiscarded atomic.Uint64
 	filtered, droppedByBytes                                   atomic.Uint64
+	serviceTextMissing, textMissing                            atomic.Uint64
 	filteredByStage                                            [filterStageCount]atomic.Uint64
 }
 
 func (c *queueCounters) snapshot(pending int) QueueStats {
 	s := QueueStats{Enqueued: c.enqueued.Load(), Dropped: c.dropped.Load(), Sent: c.sent.Load(), Failed: c.failed.Load(),
 		Errors: c.errors.Load(), ShutdownDiscarded: c.shutdownDiscarded.Load(), Filtered: c.filtered.Load(), Pending: pending,
-		DroppedByBytes: c.droppedByBytes.Load()}
+		DroppedByBytes: c.droppedByBytes.Load(), ServiceTextMissing: c.serviceTextMissing.Load(), TextMissing: c.textMissing.Load()}
 	for i := range s.FilteredByStage {
 		s.FilteredByStage[i] = c.filteredByStage[i].Load()
 	}
@@ -468,25 +474,46 @@ func (d *Dispatcher) filteredOut(q *queue, stage FilterStage, txid int64, detail
 	d.event(Event{Queue: q.name, Kind: stage.String(), TxID: txid, Detail: detail})
 }
 
-func (d *Dispatcher) application(ctx context.Context, date string, objHash int32) (string, bool, error) {
+// excludedTransaction filters out a task at the transaction-extension stage.
+// transaction nil means the service text was not found.
+func (d *Dispatcher) excludedTransaction(q *queue, txid int64, transaction *string, service int32) {
+	detail := ""
+	if transaction == nil {
+		q.stats.serviceTextMissing.Add(1)
+		detail = missingText(TextService, service)
+	}
+	d.filteredOut(q, FilterTransactionExtension, txid, detail)
+}
+
+// missingText is the filter Event detail of a dictionary miss.
+func missingText(div string, hash int32) string {
+	return fmt.Sprintf("%s text missing hash=%d", div, hash)
+}
+
+// application resolves the application of objHash. When ok is false, detail
+// is the filter Event detail.
+func (d *Dispatcher) application(ctx context.Context, date string, objHash int32) (app string, ok bool, detail string, err error) {
 	name, found, err := d.opts.Lookup(ctx, date, TextObject, objHash)
 	if err != nil {
-		return "", false, err
+		return "", false, "", err
 	}
-	app, ok := ExtractApplication(name, found)
-	return app, ok, nil
+	if !found {
+		return "", false, missingText(TextObject, objHash), nil
+	}
+	app, ok = ExtractApplication(name, found)
+	return app, ok, "", nil
 }
 
 // processXLog follows the plugin trace worker steps in order.
 func (d *Dispatcher) processXLog(q *queue, p *protocol.XLogPack) error {
 	cfg := &d.opts.Config
 	ctx := d.ctx
-	application, ok, err := d.application(ctx, scoutertime.Date(p.EndTime, d.opts.Location), p.ObjHash)
+	application, ok, detail, err := d.application(ctx, scoutertime.Date(p.EndTime, d.opts.Location), p.ObjHash)
 	if err != nil {
 		return err
 	}
 	if !ok {
-		d.filteredOut(q, FilterExtractFail, p.TxID, "")
+		d.filteredOut(q, FilterExtractFail, p.TxID, detail)
 		return nil
 	}
 	if cfg.IsExcludeApplication(application) {
@@ -503,7 +530,7 @@ func (d *Dispatcher) processXLog(q *queue, p *protocol.XLogPack) error {
 		return err
 	}
 	if cfg.IsExcludeTransaction(trace.TransactionDictContent) {
-		d.filteredOut(q, FilterTransactionExtension, p.TxID, "")
+		d.excludedTransaction(q, p.TxID, trace.TransactionDictContent, p.Service)
 		return nil
 	}
 	if cfg.IsSpringBasedApplication(application) && SpringURIFiltered(*trace.TransactionDictContent) {
@@ -518,7 +545,7 @@ func (d *Dispatcher) processXLog(q *queue, p *protocol.XLogPack) error {
 	if err != nil {
 		return err
 	}
-	return d.send(q, cfg.XLogMetaTopic, application, p.TxID, payload)
+	return d.send(q, cfg.XLogMetaTopic, application, p.TxID, payload, trace.textMissing())
 }
 
 // processProfile follows the plugin profile worker steps in order. elapsed is always 0 from the
@@ -531,12 +558,12 @@ func (d *Dispatcher) processProfile(q *queue, p *protocol.ProfilePack, elapsed i
 		d.filteredOut(q, FilterFilteredTrace, p.TxID, "")
 		return nil
 	}
-	application, ok, err := d.application(ctx, scoutertime.Date(p.Time, d.opts.Location), p.ObjHash)
+	application, ok, detail, err := d.application(ctx, scoutertime.Date(p.Time, d.opts.Location), p.ObjHash)
 	if err != nil {
 		return err
 	}
 	if !ok {
-		d.filteredOut(q, FilterExtractFail, p.TxID, "")
+		d.filteredOut(q, FilterExtractFail, p.TxID, detail)
 		return nil
 	}
 	if cfg.IsExcludeApplication(application) {
@@ -548,7 +575,7 @@ func (d *Dispatcher) processProfile(q *queue, p *protocol.ProfilePack, elapsed i
 		return err
 	}
 	if cfg.IsExcludeTransaction(span.TransactionDictContent) {
-		d.filteredOut(q, FilterTransactionExtension, p.TxID, "")
+		d.excludedTransaction(q, p.TxID, span.TransactionDictContent, p.Service)
 		return nil
 	}
 	if cfg.IsSpringBasedApplication(application) && SpringURIFiltered(*span.TransactionDictContent) {
@@ -563,7 +590,7 @@ func (d *Dispatcher) processProfile(q *queue, p *protocol.ProfilePack, elapsed i
 	if err != nil {
 		return err
 	}
-	return d.send(q, cfg.XLogProfileTopic, application, p.TxID, payload)
+	return d.send(q, cfg.XLogProfileTopic, application, p.TxID, payload, span.textMissing())
 }
 
 // BuildRecord assembles the Kafka record exactly as the plugin Kafka dispatcher does.
@@ -583,13 +610,16 @@ func BuildRecord(topic string, partitionCount int32, application string, txid in
 	}
 }
 
-func (d *Dispatcher) send(q *queue, topic, application string, txid int64, payload []byte) error {
+func (d *Dispatcher) send(q *queue, topic, application string, txid int64, payload []byte, textMissing bool) error {
 	rec := BuildRecord(topic, d.opts.Config.TopicPartitionCount, application, txid, payload)
 	if err := d.opts.Sink.Enqueue(d.ctx, rec); err != nil {
 		// Java counts the async callback failure and logs; no re-enqueue.
 		d.countFailure(q, &q.stats.failed, err)
 		d.event(Event{Queue: q.name, Kind: "sink", TxID: txid, Detail: topic, Err: err})
 		return nil
+	}
+	if textMissing {
+		q.stats.textMissing.Add(1)
 	}
 	q.stats.sent.Add(1)
 	return nil

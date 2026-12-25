@@ -3,6 +3,7 @@ package pulse
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -16,6 +17,9 @@ type ProfileStepData struct {
 	MainValue           *string
 	AdditionalValueList []string
 	Step                []byte
+	// unlabeled: a value above is the "**unlabeled**" marker of a dictionary
+	// miss. Not serialized.
+	unlabeled bool
 }
 
 // Span is the plugin span stream model. Profile nil is a Java null list
@@ -114,19 +118,19 @@ func javaIPString(ip []byte) string {
 }
 
 // textIfNullDefault is the plugin text lookup with default: hash 0 is
-// "", a miss or blank text is "**unlabeled**:<type>:<hash>".
-func textIfNullDefault(ctx context.Context, lookup TextLookup, date, div string, hash int32) (string, error) {
+// "", a miss or blank text is "**unlabeled**:<type>:<hash>" with unlabeled true.
+func textIfNullDefault(ctx context.Context, lookup TextLookup, date, div string, hash int32) (text string, unlabeled bool, err error) {
 	if hash == 0 {
-		return "", nil
+		return "", false, nil
 	}
 	text, found, err := lookup(ctx, date, div, hash)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if !found || javaIsBlank(text) {
-		return "**unlabeled**:" + div + ":" + strconv.Itoa(int(hash)), nil
+		return "**unlabeled**:" + div + ":" + strconv.Itoa(int(hash)), true, nil
 	}
-	return text, nil
+	return text, false, nil
 }
 
 // ConvertProfileSteps is the plugin profile step conversion. Steps are decoded
@@ -149,14 +153,14 @@ func ConvertProfileSteps(ctx context.Context, lookup TextLookup, profile []byte,
 	for _, step := range steps {
 		data := ProfileStepData{AdditionalValueList: []string{}}
 		if div, hash, ok := mainTextHash(step); ok {
-			text, err := textIfNullDefault(ctx, lookup, nowDate, div, hash)
+			text, unlabeled, err := textIfNullDefault(ctx, lookup, nowDate, div, hash)
 			if err != nil {
 				return nil, err
 			}
 			if pm, isParam := step.(*protocol.ParameterizedMessageStep); isParam {
 				text = buildParameterizedMessage(text, pm.ParamString)
 			}
-			data.MainValue = &text
+			data.MainValue, data.unlabeled = &text, unlabeled
 		} else {
 			empty := ""
 			data.MainValue = &empty
@@ -169,11 +173,12 @@ func ConvertProfileSteps(ctx context.Context, lookup TextLookup, profile []byte,
 				data.MainValue = &ip
 			case *protocol.DumpStep:
 				for _, frame := range s.Stacks {
-					text, err := textIfNullDefault(ctx, lookup, nowDate, TextStackElement, frame)
+					text, unlabeled, err := textIfNullDefault(ctx, lookup, nowDate, TextStackElement, frame)
 					if err != nil {
 						return nil, err
 					}
 					data.AdditionalValueList = append(data.AdditionalValueList, text)
+					data.unlabeled = data.unlabeled || unlabeled
 				}
 			}
 		}
@@ -225,6 +230,11 @@ func ConvertProfile(ctx context.Context, lookup TextLookup, loc *time.Location, 
 	}
 	s.TransactionDictContent = strPtr(service, found)
 	return s, nil
+}
+
+// textMissing reports whether a step value is an "**unlabeled**" marker.
+func (s *Span) textMissing() bool {
+	return slices.ContainsFunc(s.Profile, func(d ProfileStepData) bool { return d.unlabeled })
 }
 
 func (s *Span) Rebase(cond RebaseCondition) {

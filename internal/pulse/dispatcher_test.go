@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -196,6 +197,124 @@ func TestDispatcherRecordsAndFilters(t *testing.T) {
 	}
 	if _, ok := byKey["dev-pulse-scouter-xlog-profile/0000000000000000"]; !ok {
 		t.Fatal("txid 0 profile must not be filtered by the status map")
+	}
+}
+
+// A request or profile whose service text is missing leaves at the
+// transaction-extension stage like an excluded extension. Only the former is
+// counted in ServiceTextMissing, and its Event names the reason and the hash.
+func TestDispatcherCountsMissingServiceText(t *testing.T) {
+	opts, _, sink, _ := testOptions(t, nil)
+	var mu sync.Mutex
+	details := map[string]string{}
+	opts.OnEvent = func(e Event) {
+		mu.Lock()
+		details[fmt.Sprintf("%s/%s/%d", e.Queue, e.Kind, e.TxID)] = e.Detail
+		mu.Unlock()
+	}
+	d, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.OfferXLog(xlogPack(100, -999, 1, 200)) // no service text
+	d.OfferXLog(xlogPack(100, 201, 2, 200))  // excluded extension
+	d.OfferXLog(xlogPack(998, 202, 3, 200))  // no object text
+	d.OfferXLog(xlogPack(103, 202, 4, 200))  // malformed object name
+	d.OfferProfile(profilePack(100, -999, 1))
+	d.OfferProfile(profilePack(100, 201, 2))
+	d.OfferProfile(profilePack(998, 202, 3))
+	if err := d.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	s := d.Stats()
+	for _, c := range []struct {
+		name     string
+		q        QueueStats
+		filtered uint64
+	}{{"xlog", s.XLog, 4}, {"profile", s.Profile, 3}} {
+		if c.q.Filtered != c.filtered || c.q.FilteredByStage[FilterTransactionExtension] != 2 || c.q.ServiceTextMissing != 1 || c.q.TextMissing != 0 {
+			t.Errorf("%s stats %+v", c.name, c.q)
+		}
+	}
+	if n := len(sink.all()); n != 0 {
+		t.Fatalf("%d records sent", n)
+	}
+	want := map[string]string{
+		"xlog-meta/transaction-extension/1":    "service text missing hash=-999",
+		"xlog-meta/transaction-extension/2":    "",
+		"xlog-meta/application-extract/3":      "object text missing hash=998",
+		"xlog-meta/application-extract/4":      "",
+		"xlog-profile/transaction-extension/1": "service text missing hash=-999",
+		"xlog-profile/transaction-extension/2": "",
+		"xlog-profile/application-extract/3":   "object text missing hash=998",
+	}
+	if !maps.Equal(details, want) {
+		t.Fatalf("events %q\nwant %q", details, want)
+	}
+}
+
+// TextMissing counts the sent records, not the missing values, that carry a
+// null thread/error text or an "**unlabeled**" step value. Hash 0 means the
+// Agent had no text to send, so it is not a miss.
+func TestDispatcherCountsSentRecordsWithMissingText(t *testing.T) {
+	xlog := func(thread, errHash int32) func(*testing.T, *Dispatcher) {
+		return func(t *testing.T, d *Dispatcher) {
+			p := xlogPack(100, 202, 1, 200)
+			p.ThreadNameHash, p.Error = thread, errHash
+			d.OfferXLog(p)
+		}
+	}
+	profile := func(steps ...protocol.Step) func(*testing.T, *Dispatcher) {
+		return func(t *testing.T, d *Dispatcher) {
+			p := profilePack(100, 202, 1)
+			var err error
+			if p.Profile, err = protocol.EncodeSteps(steps, StepLimits); err != nil {
+				t.Fatal(err)
+			}
+			d.OfferProfile(p)
+		}
+	}
+	for _, c := range []struct {
+		name  string
+		offer func(*testing.T, *Dispatcher)
+		want  uint64
+	}{
+		{"all found", xlog(300, 400), 0},
+		{"no thread and no error", xlog(0, 0), 0},
+		{"thread missing", xlog(999, 0), 1},
+		{"error missing", xlog(300, 999), 1},
+		{"both missing count one record", xlog(999, 999), 1},
+		{"steps found", profile(&protocol.SQLStep{Hash: 500}, &protocol.SQLStep{Hash: 0}, &protocol.DumpStep{Stacks: []int32{0}}), 0},
+		{"message that looks unlabeled", profile(&protocol.MessageStep{Message: "**unlabeled**:sql:1"}), 0},
+		{"two steps missing count one record", profile(&protocol.SQLStep{Hash: 999}, &protocol.MethodStep{Hash: 999}), 1},
+		{"blank text", profile(&protocol.SQLStep{Hash: 501}), 1},
+		{"stack frame missing", profile(&protocol.DumpStep{Stacks: []int32{999, 0}}), 1},
+	} {
+		for _, rejected := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/rejected=%t", c.name, rejected), func(t *testing.T) {
+				opts, dict, sink, _ := testOptions(t, nil)
+				dict.put("", TextError, 400, "error text")
+				dict.put("", TextSQL, 500, "select 1")
+				dict.put("", TextSQL, 501, " ")
+				sent, want := uint64(1), c.want
+				if rejected { // never left: only Failed
+					sink.err = errors.New("buffer full")
+					sent, want = 0, 0
+				}
+				d, err := New(opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.offer(t, d)
+				if err := d.Close(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				s := d.Stats()
+				if s.XLog.Sent+s.Profile.Sent != sent || s.XLog.TextMissing+s.Profile.TextMissing != want || s.XLog.ServiceTextMissing+s.Profile.ServiceTextMissing != 0 {
+					t.Fatalf("want sent=%d missing=%d; xlog %+v profile %+v", sent, want, s.XLog, s.Profile)
+				}
+			})
+		}
 	}
 }
 

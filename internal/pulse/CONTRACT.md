@@ -65,7 +65,7 @@ golden으로 확정된 사실: Trace JSON key 순서는 `traceId … ignoreGloba
 | application 추출 실패 | 길이 2 split → `ArrayIndexOutOfBoundsException`, dictionary miss → `NullPointerException`으로 task 실패(로그만, filtered 미계수) | 모두 `application-extract` 단계 filtered로 계수 | 정상 계약과 결함 후보 분리; 미전송 결과는 동일 |
 | dictionary 조회 오류 | `TextRD.getString`이 예외를 삼켜 null | lookup error를 task 오류로 `Errors` 계수·이벤트 보고 | silent error 금지. ctx 취소도 같은 경로 |
 | profile step decode 실패/미지원 type | `RuntimeException` → worker 로그 | `Errors` 계수·이벤트 | 동일하게 미전송 |
-| 통계 | 10초마다 로그 후 reset | 단조 증가 counter, 단계별 filtered 분리, `Errors`/`ShutdownDiscarded` 추가 | 운영 집계 요구 |
+| 통계 | 10초마다 로그 후 reset | 단조 증가 counter, 단계별 filtered 분리, `Errors`/`ShutdownDiscarded`와 못 찾은 이름의 수 `ServiceTextMissing`/`TextMissing`(아래 "못 찾은 이름의 계수") 추가 | 운영 집계 요구 |
 | `sent` 의미 | producer callback 성공(acks=0) | `Sink.Enqueue` 수락 | broker 영속 증거가 아님. producer 자체 stat은 kafka 패키지 담당 |
 | filtered txid map 상한 | 무제한 `ConcurrentHashMap`, 10,000개 이상일 때만 만료 항목 제거 | 10,000 이상에서 만료 제거 + `MaxFilteredTraces`(기본 100,000) 초과 시 가장 오래된 항목 제거 | 메모리 상한 |
 | 종료 | `shutdownNow`, drain 없음 | `Close(ctx)`가 offer를 거절하고 ctx 만료까지 drain, 잔여는 `ShutdownDiscarded` | 소유자·종료 경로 명확화 |
@@ -90,6 +90,17 @@ golden으로 확정된 사실: Trace JSON key 순서는 `traceId … ignoreGloba
 - Kafka 장애만으로는 dispatcher queue가 쌓이지 않는다: worker의 `Sink.Enqueue`는 broker를 기다리지 않고 buffer가 차면 즉시 실패한다. dispatcher queue가 쌓이는 경우는 worker가 느린 경우(dictionary 조회 지연 등)다.
 - 노출: `QueueStats.PendingBytes`, `MaxPendingBytes`, `DroppedByBytes`는 `/health`의 `pulse.dispatcher`(Stats를 그대로 JSON으로 직렬화)와 종료 로그 `pulse=…`에 나온다. producer `Stats`는 `/health`의 `pulse.kafka`와 종료 로그 `kafka=…`에 나온다.
 - 상한은 `Options.MaxXLogQueueBytes`/`MaxProfileQueueBytes`(0이면 기본값)다. Java 키 집합(`JavaKeys`)은 바꾸지 않았고, 서버는 Go 전용 재기동 키 `go_pulse_xlog_queue_mb`/`go_pulse_profile_queue_mb`(`internal/config/golimits.go`)로 이 값을 정한다.
+
+## 못 찾은 이름의 계수 (2026-12-25)
+
+이름(text)을 못 찾았을 때의 동작은 원본과 같다: 서비스 이름이 없으면 보내지 않고, 다시 찾지 않는다. 나머지 이름은 `null`이나 `**unlabeled**`로 보낸다. 아래 두 값은 세기만 하고 Kafka record와 기존 카운터는 바꾸지 않는다.
+
+- `ServiceTextMissing`: `FilteredByStage[transaction-extension]` 가운데 서비스 이름을 못 찾은 task 수. 나머지는 확장자 제외다. 새 단계를 만들지 않은 것은 원본의 단계 이름(golden `filtered_stage`)을 유지하기 위해서다.
+- `TextMissing`: `Sent` 가운데 스레드 이름·오류 문장이 `null`이거나(XLog), step 값에 `**unlabeled**:<type>:<hash>`가 있는(Profile) record 수. 한 record에 여럿이 있어도 1이고, sink가 거절한 record는 세지 않는다. hash 0은 Agent가 보낸 이름이 없다는 뜻이라 세지 않는다. dictionary에 공백 문자열이 있어 `**unlabeled**`가 된 것은 센다.
+- object 이름을 못 찾은 task는 전처럼 `application-extract`에만 센다.
+- 필터 Event의 `Detail`에 이유와 hash를 적는다: `service text missing hash=<hash>`, `object text missing hash=<hash>`. 확장자 제외와 이름 형식 오류의 `Detail`은 전처럼 비어 있다. 요청 이름은 적지 않는다. 로그 gate와 양의 제한(debug일 때만, 1초 1건, 대기 64건)은 그대로다.
+- 노출: `/health`의 `pulse.dispatcher`와 종료 로그 `pulse=…`.
+- 검증: `TestDispatcherCountsMissingServiceText`, `TestDispatcherCountsSentRecordsWithMissingText`, `TestRuntimePulseCountsXLogAheadOfServiceText`(이름보다 먼저 온 XLog만 빠지고 이름이 온 뒤의 XLog는 전송).
 
 ## profile text 날짜 규칙(재현한 Java 동작)
 
