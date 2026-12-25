@@ -23,6 +23,7 @@ import (
 	"github.com/snowvil/scouter-go/internal/ingest"
 	"github.com/snowvil/scouter-go/internal/logger"
 	"github.com/snowvil/scouter-go/internal/pulse"
+	"github.com/snowvil/scouter-go/internal/pulse/kafka"
 	"github.com/snowvil/scouter-go/internal/server"
 	"github.com/snowvil/scouter-go/internal/storage"
 	"github.com/snowvil/scouter-go/internal/telegraf"
@@ -76,6 +77,7 @@ func main() {
 	accountDir := flag.String("account-dir", "", "directory of account.xml/account_group.xml (Java conf dir; default: the --conf directory; with --user/--password and no --account-dir the files are not used)")
 	pulseConf := flag.String("pulse-conf", "", "enable the built-in Pulse Kafka stream with this Java-style properties file (ext_plugin_pulse_* keys)")
 	pulseAcks := flag.Int("pulse-kafka-acks", 0, "Pulse producer acks: 0 (plugin contract), 1 or -1")
+	pulseMaxRecord := flag.Int("pulse-kafka-max-record-bytes", kafka.DefaultRecordLimit, fmt.Sprintf("Go-only: largest Kafka record Pulse sends, in bytes before compression (%d..%d); a larger one is dropped and counted, never split. Raise it only after the topic, the brokers and every consumer accept the size, and not while Pulse 1.x receives the records", kafka.MinRecordLimit, kafka.MaxRecordLimit))
 	pulseSecurity := registerPulseSecurityFlags(flag.CommandLine)
 	shutdownTimeout := flag.Duration("shutdown-timeout", defaultShutdownTimeout, "Go-only: budget for the whole graceful shutdown after SIGTERM/SIGINT/SIGHUP, exit file deletion or console quit; past it the stalled stage and the queued records are logged and the process exits 3 (the clean-shutdown marker exists only if the store had closed: marker=written in that line). 0 disables it; SIGINT/SIGTERM again more than 1s after the first signal always exits at once")
 	profileDir := flag.String("profile-dir", "", "measurement only: write cpu/block/mutex/heap pprof files here at shutdown")
@@ -203,6 +205,9 @@ func main() {
 		if *pulseAcks != 0 && *pulseAcks != 1 && *pulseAcks != -1 {
 			fatal("--pulse-kafka-acks must be 0, 1 or -1")
 		}
+		if err := kafka.CheckRecordLimit(*pulseMaxRecord); err != nil {
+			fatal("--pulse-kafka-max-record-bytes: ", err)
+		}
 	}
 	if *pulseConf != "" {
 		f, err := os.Open(*pulseConf)
@@ -217,9 +222,9 @@ func main() {
 		for _, k := range unknown {
 			log.Printf("pulse: unknown key %s ignored", k)
 		}
-		cfg.Pulse = &server.PulseConfig{Values: values, Acks: int16(*pulseAcks)}
+		cfg.Pulse = &server.PulseConfig{Values: values, Acks: int16(*pulseAcks), MaxRecordBytes: *pulseMaxRecord}
 	} else if fromConf.pulse != nil {
-		cfg.Pulse = &server.PulseConfig{Values: fromConf.pulse, Acks: int16(*pulseAcks)}
+		cfg.Pulse = &server.PulseConfig{Values: fromConf.pulse, Acks: int16(*pulseAcks), MaxRecordBytes: *pulseMaxRecord}
 	}
 	if cfg.Pulse != nil {
 		if cfg.Pulse.Security, err = loadPulseSecurity(pulseSecurity, explicit, cfg.Pulse.Values); err != nil {

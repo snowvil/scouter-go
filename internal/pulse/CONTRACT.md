@@ -35,6 +35,18 @@ Kafka producer(`internal/pulse/kafka`)와 server flag/stat 연결은 이 패키�
 
 검증(2026-10-15): fake broker 버전 행렬(Metadata 1..13 × Produce 3/5/7/8/9/10/12, unknown tagged field 주입, 구형 broker의 ApiVersions v3 거절→v0 재시도), 경계·fuzz(`FuzzLZ4RoundTrip`, `FuzzMetadataResponse` v1..13, `FuzzProduceResponse` v3..12, `FuzzApiVersionsResponse` v0/v3, `FuzzSkipTags`), Java oracle(`TestJavaLZ4Oracle`: kafka-clients 4.0.0 `MemoryRecords`+`ensureValid`가 Go lz4/none batch 5종과 LZ4 frame 11종을 동일하게 해제, 역방향으로 Java frame·lz4 batch를 Go 테스트 decoder가 해제, lz4-java XXH32 벡터 일치, 빈 입력·5 byte 입력 frame은 byte 단위 동일), 실제 Kafka 4.0.0 KRaft broker(협상 ApiVersions v3/Metadata v13/Produce v12, non-flexible 강제 시 v0/v8/v8; 7개 시나리오 각 96 record 소비 일치, broker segment의 batch codec lz4 35·none 1).
 
+### 최대 record 크기 (Go 전용)
+
+옵션 `--pulse-kafka-max-record-bytes`와 운영 조건은 [runtime](../../docs/compatibility/runtime.md#pulse-최대-record-크기)이 정본이다.
+
+| 항목 | 계약 |
+|---|---|
+| 기본 | `MaxRecordBytes` 1MiB(Java `max.request.size` 기본값). 값을 주지 않으면 바이트·묶음·요청·계수·오류가 이 옵션이 없을 때와 같다 |
+| 초과 | `ErrRecordTooLarge`로 record 전체를 거절하고 `Dropped`로 센다. 나누거나 자르지 않는다 |
+| 요청 묶음 | `MaxRequestBytes`는 1MiB 그대로 두어 보통 batch의 묶음을 바꾸지 않는다. 이보다 큰 batch는 혼자 한 요청이 된다. 128KiB(`BatchBytes`)를 넘는 record는 원래 혼자 한 batch이므로, 거절돼도 같은 batch로 잃는 record가 없다. 평문에서는 뒤에 온 작은 batch가 앞선 요청의 빈자리에 들어가 큰 record보다 먼저 갈 수 있다(기존 묶음 규칙과 같음) |
+| 아래 한계 128KiB | `BatchBytes`와 같다. 이보다 작으면 보통 record를 모은 batch가 설정값을 넘을 수 있어, topic 상한을 설정값에 맞춰도 거절될 수 있다 |
+| 위 한계 16MiB | `BufferBytes` 64MiB의 1/4이라 큰 record 하나가 버퍼를 독차지하지 않고, 재조립한 UDP pack의 상한 8MiB의 2배라 단계를 본문과 Base64로 두 번 싣는 JSON의 몫을 둔다. dictionary 문자열은 pack 크기와 무관하게 더해지므로 모든 profile이 들어간다는 보장은 아니다. dispatcher의 profile queue 64MiB는 변환 전 pack을 세므로 이 값과 직접 관계가 없다. 상수 `kafka.MaxRecordLimit` 한 곳에서 바꾼다 |
+
 ### TLS와 SCRAM-SHA-512 (Go 전용, 기본 꺼짐)
 
 옵션과 운영 동작은 [runtime](../../docs/compatibility/runtime.md#pulse-kafka-tls와-scram)이 정본이다. 구현 계약은 다음과 같다.

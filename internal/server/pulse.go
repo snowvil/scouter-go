@@ -28,6 +28,9 @@ type PulseConfig struct {
 	Values                                  map[string]string
 	Acks                                    int16
 	MaxXLogQueueBytes, MaxProfileQueueBytes int64
+	// MaxRecordBytes is Go-only (kafka.CheckRecordLimit gives the range); zero
+	// keeps the plugin's 1 MiB.
+	MaxRecordBytes int
 	// Security is Go-only; nil keeps the plugin's plain TCP connections.
 	Security *PulseSecurity
 }
@@ -89,11 +92,13 @@ type pulseStream struct {
 }
 
 // newPulseSink is replaced by tests to observe records without a broker.
-var newPulseSink = func(cfg pulse.Config, acks int16, report func(kafka.ErrorEvent)) (pulse.Sink, *kafka.Producer, error) {
-	return newKafkaSink(cfg, acks, PulseSecurity{}, report)
-}
+var newPulseSink = newKafkaSink
 
-func newKafkaSink(cfg pulse.Config, acks int16, security PulseSecurity, report func(kafka.ErrorEvent)) (pulse.Sink, *kafka.Producer, error) {
+func newKafkaSink(cfg pulse.Config, opts *PulseConfig, report func(kafka.ErrorEvent)) (pulse.Sink, *kafka.Producer, error) {
+	var security PulseSecurity
+	if opts.Security != nil {
+		security = *opts.Security
+	}
 	servers := strings.Split(cfg.KafkaServers, ",")
 	bootstrap := servers[:0]
 	for _, s := range servers {
@@ -105,7 +110,7 @@ func newKafkaSink(cfg pulse.Config, acks int16, security PulseSecurity, report f
 		return nil, nil, fmt.Errorf("%s is empty", pulse.KeyKafkaServers)
 	}
 	timeout := time.Duration(cfg.ProduceTimeoutMillis) * time.Millisecond
-	p, err := kafka.NewProducer(kafka.Config{Bootstrap: bootstrap, ClientID: "scouter-go-pulse", Acks: acks, RequestTimeout: timeout, DeliveryTimeout: timeout + 100*time.Millisecond, OnError: report,
+	p, err := kafka.NewProducer(kafka.Config{Bootstrap: bootstrap, ClientID: "scouter-go-pulse", Acks: opts.Acks, MaxRecordBytes: opts.MaxRecordBytes, RequestTimeout: timeout, DeliveryTimeout: timeout + 100*time.Millisecond, OnError: report,
 		TLS: security.TLS, RootCAs: security.RootCAs, SCRAM: security.SCRAM})
 	if err != nil {
 		return nil, nil, err
@@ -154,11 +159,7 @@ func (r *Runtime) openPulseStrict(cfg *PulseConfig, lookup pulse.TextLookup, loc
 			s.dropped.Add(1)
 		}
 	}
-	if cfg.Security == nil {
-		s.sink, s.producer, err = newPulseSink(conf, cfg.Acks, report)
-	} else {
-		s.sink, s.producer, err = newKafkaSink(conf, cfg.Acks, *cfg.Security, report)
-	}
+	s.sink, s.producer, err = newPulseSink(conf, cfg, report)
 	if err != nil {
 		return err
 	}
@@ -172,6 +173,9 @@ func (r *Runtime) openPulseStrict(cfg *PulseConfig, lookup pulse.TextLookup, loc
 	}
 	r.pulse = s
 	log.Printf("pulse enabled: topics %s/%s partitions %d workers %d queue %d acks %d", conf.XLogMetaTopic, conf.XLogProfileTopic, conf.TopicPartitionCount, conf.DispatchWorkerCount, conf.DispatchQueueCapacity, cfg.Acks)
+	for _, line := range pulseRecordLimitLines(cfg.MaxRecordBytes, cfg.Acks) {
+		log.Print(line)
+	}
 	if sec := cfg.Security; sec != nil {
 		log.Printf("pulse kafka security: tls=%t scram-sha-512=%t", sec.TLS, sec.SCRAM != nil)
 		if sec.SCRAM != nil && !sec.TLS {
@@ -182,6 +186,23 @@ func (r *Runtime) openPulseStrict(cfg *PulseConfig, lookup pulse.TextLookup, loc
 		log.Print(w)
 	}
 	return nil
+}
+
+// pulseRecordLimitLines tells what a changed record limit depends on. Nothing
+// is logged for the default, which every default topic accepts.
+func pulseRecordLimitLines(limit int, acks int16) []string {
+	if limit == 0 || limit == kafka.DefaultRecordLimit {
+		return nil
+	}
+	out := []string{fmt.Sprintf("pulse kafka: maximum record size %d bytes (default %d)", limit, kafka.DefaultRecordLimit)}
+	if limit < kafka.DefaultRecordLimit {
+		return out
+	}
+	out = append(out, "WARNING: pulse: Kafka records above the default size need the topic (max.message.bytes), the brokers (message.max.bytes, replica.fetch.max.bytes) and every consumer to accept them first; keep the default while Pulse 1.x receives them")
+	if acks == 0 {
+		out = append(out, "WARNING: pulse: with acks=0 a record the broker refuses as too large is lost without an error and counted as sent, and the broker then closes the connection, which can lose other records too; use --pulse-kafka-acks=1")
+	}
+	return out
 }
 
 // pulseAppFilters are the application-name filters whose plugin defaults

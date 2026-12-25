@@ -41,6 +41,32 @@ func ParseCompression(s string) (Compression, error) {
 	return "", fmt.Errorf("%w: unknown compression.type %q", ErrInvalidConfig, s)
 }
 
+// Range of Config.MaxRecordBytes, the size of one record with its batch header
+// before compression. The highest value lives only here.
+//
+//   - Lowest: the batch size. No batch of ordinary records is larger, so with
+//     any allowed value a topic that accepts MaxRecordBytes accepts every batch.
+//   - Default: Java max.request.size, which the plugin does not set.
+//   - Highest: twice the 8MiB a reassembled UDP pack may have (the JSON repeats
+//     each step as text and Base64) and a quarter of the 64MiB BufferBytes, so
+//     one record cannot push out most of the others. It says nothing about what
+//     a consumer accepts.
+const (
+	MinRecordLimit     = defaultBatchBytes
+	DefaultRecordLimit = 1 << 20
+	MaxRecordLimit     = 16 << 20
+
+	defaultBatchBytes = 128 << 10
+)
+
+// CheckRecordLimit rejects a MaxRecordBytes outside the range.
+func CheckRecordLimit(n int) error {
+	if n < MinRecordLimit || n > MaxRecordLimit {
+		return fmt.Errorf("%w: maximum record size %d is outside %d..%d bytes", ErrInvalidConfig, n, MinRecordLimit, MaxRecordLimit)
+	}
+	return nil
+}
+
 // Config mirrors the Java producer settings recorded in
 // docs/compatibility/pulse-contract.md where a Go equivalent exists. Zero
 // values take the defaults below; negative values are rejected.
@@ -63,7 +89,9 @@ type Config struct {
 	// drop-new, and 64MiB already holds ~4s of 10,000 TPS at 1.5KiB/record.
 	BufferBytes int64
 	// MaxRecordBytes (Java max.request.size=1MiB) rejects a single record.
-	// MaxRequestBytes bounds one Produce request (several batches).
+	// MaxRequestBytes bounds how many batches share one Produce request; a
+	// record above it is still sent, in a request of its own, so raising
+	// MaxRecordBytes alone leaves the grouping of ordinary records as it was.
 	MaxRecordBytes, MaxRequestBytes int
 	// RequestTimeout (Java request.timeout.ms = produce timeout 5000ms) is the
 	// write/read deadline per request. DeliveryTimeout (Java delivery.timeout =
@@ -136,8 +164,8 @@ func (c Config) normalized() (Config, error) {
 		p        *int
 		fallback int
 	}{
-		{&c.BatchBytes, 128 << 10},
-		{&c.MaxRecordBytes, 1 << 20},
+		{&c.BatchBytes, defaultBatchBytes},
+		{&c.MaxRecordBytes, DefaultRecordLimit},
 		{&c.MaxRequestBytes, 1 << 20},
 		{&c.MaxTopics, 64},
 		{&c.JobQueue, 4},
@@ -155,11 +183,11 @@ func (c Config) normalized() (Config, error) {
 	if c.BufferBytes == 0 {
 		c.BufferBytes = 64 << 20
 	}
-	if c.MaxRecordBytes > math.MaxInt32-batchHeaderLen || c.MaxRequestBytes > math.MaxInt32 {
-		return c, fmt.Errorf("%w: record/request size exceeds int32", ErrInvalidConfig)
+	if c.MaxRequestBytes > math.MaxInt32 {
+		return c, fmt.Errorf("%w: request size exceeds int32", ErrInvalidConfig)
 	}
-	if c.MaxRecordBytes > c.MaxRequestBytes {
-		return c, fmt.Errorf("%w: MaxRecordBytes > MaxRequestBytes", ErrInvalidConfig)
+	if err := CheckRecordLimit(c.MaxRecordBytes); err != nil {
+		return c, err
 	}
 	for _, f := range []struct {
 		p        *time.Duration

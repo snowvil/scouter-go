@@ -129,7 +129,7 @@ flag를 명시(`flag.Visit`)하지 않았고 conf(파일 또는 환경변수 fal
 | `net_http_api_cors_*`, `net_http_api_auth_*`, `net_http_api_session_timeout`, `net_webapp_tcp_client_pool_size/timeout` | 없음 | webapp 설정. `net_http_api_session_timeout`·`net_webapp_tcp_client_pool_size`는 기동 시, 나머지는 live(§5.3) |
 | `mgr_purge_enabled` | `--purge` | conf에 키가 있을 때만 사용. **키가 없으면 Go 기본 off**(Java 기본 true와 다름: 삭제 동작은 opt-in). live(flag 고정) |
 | `mgr_purge_*` | `--mgr-purge-*` | conf 값 위에 flag 값을 덮어 `storage.JavaRetentionConfig`. `--mgr-purge-*`/`--purge-interval`은 `--purge` 또는 `mgr_purge_enabled=true` 필요 |
-| `ext_plugin_pulse_*` | `--pulse-conf` | `--pulse-conf`가 없고 conf에 Pulse 키가 하나라도 있으면 같은 파일로 Pulse 구성. `--pulse-kafka-acks`는 공통 |
+| `ext_plugin_pulse_*` | `--pulse-conf` | `--pulse-conf`가 없고 conf에 Pulse 키가 하나라도 있으면 같은 파일로 Pulse 구성. `--pulse-kafka-acks`와 `--pulse-kafka-max-record-bytes`는 공통 |
 | `account_use_ldap`, `account_ldap_*` | 없음 | `account_use_ldap=true`면 LOGIN이 LDAP bind(계정 파일은 목록·정책 유지). 기동 값은 `account.Config.LDAP`, 이후 live(`SetLDAP`) |
 | `object_deadtime_ms` | 없음 | `server.Config.ObjectDeadTime`(Snapshot 없을 때)과 live 값 |
 | live 키(§5) | 없음 | `Snapshot.Live()` |

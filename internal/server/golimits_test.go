@@ -114,7 +114,7 @@ func TestTextCacheResetLiveParallel(t *testing.T) {
 // returns the live ones to their defaults.
 func TestGoLimitsFromConfig(t *testing.T) {
 	original := newPulseSink
-	newPulseSink = func(pulse.Config, int16, func(kafka.ErrorEvent)) (pulse.Sink, *kafka.Producer, error) {
+	newPulseSink = func(pulse.Config, *PulseConfig, func(kafka.ErrorEvent)) (pulse.Sink, *kafka.Producer, error) {
 		return &memorySink{}, nil, nil
 	}
 	t.Cleanup(func() { newPulseSink = original })

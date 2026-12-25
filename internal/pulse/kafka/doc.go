@@ -53,6 +53,9 @@
 //     per request compensates; with acks=0 no response is awaited anyway.
 //   - buffer.memory defaults to 64MiB instead of the Java 512MiB (shared host,
 //     drop-new contract; see Config.BufferBytes).
+//   - The record size limit can be changed (Config.MaxRecordBytes, default the
+//     Java 1MiB). A record above it is dropped and counted, never split, and
+//     one above MaxRequestBytes is sent in a request of its own.
 //   - Shutdown is a bounded drain (Close) rather than the Java shutdownNow
 //     without drain; records not attempted are reported as abandoned.
 //

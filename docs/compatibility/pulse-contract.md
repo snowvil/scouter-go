@@ -165,6 +165,8 @@ Go 표준 검증 `make check`, `make race`, `make fuzz`, `make bench`, `make fix
 
 **Go producer의 의도된 차이**(`internal/pulse/kafka/doc.go`, [pulse CONTRACT](../../internal/pulse/CONTRACT.md)): compression은 Java plugin과 같은 `lz4`가 기본이고 `none`을 고를 수 있다(LZ4 frame 형식은 같고 압축 bytes는 lz4-java와 다를 수 있다. 줄지 않는 batch는 codec none으로 보낸다). ApiVersions v3(미지원 broker는 v0 재시도), Metadata v1–13, Produce v3–12 중 최고 공통 버전을 쓰며 flexible version의 tagged field는 모두 건너뛴다. 연결당 in-flight 1, buffer 기본 64MiB(Java 512MiB 아님, 초과 시 대기 없이 drop하고 `DroppedBufferFull`로 구분), bounded Close drain, acks 기본 0에 `--pulse-kafka-acks`로 1/-1 선택 가능(내구성 옵션 비교는 별도 결정).
 
+**최대 record 크기**: 원본 plugin은 `max.request.size`를 정하지 않아 kafka-clients 기본값 1MiB로 고정이고, 넘는 record는 버린다. Go도 기본은 같은 1MiB이며 `--pulse-kafka-max-record-bytes`로 바꿀 수 있다(Go 전용). 넘는 record를 나누거나 자르지 않는 것은 같다. 올리는 조건과 위험은 [runtime](runtime.md#pulse-최대-record-크기)에 있다.
+
 **Go 전용 TLS와 SCRAM-SHA-512**: 원본 plugin의 producer 설정에는 없는 선택 기능이며 기본은 꺼짐이다. 켜지 않으면 접속 방식과 요청 바이트가 바뀌지 않는다(`TestPlaintextWireUnchanged`). topic·key·header·JSON·batch 계약은 켜도 같다. 옵션, 예시, 실패 동작, 권장 acks는 [runtime](runtime.md#pulse-kafka-tls와-scram)에 있다.
 
 > 갱신: 위 문단은 lz4 압축과 flexible version 구현 뒤의 상태다. 이전 판은 "compression none, flexible version 미지원"이었다. 검증은 fake broker 버전 행렬, kafka-clients 4.0.0 `TestJavaLZ4Oracle`, 격리 Kafka 4.0.0 KRaft broker(협상 ApiVersions v3/Metadata v13/Produce v12, segment의 batch codec lz4 확인)이며 상세는 pulse CONTRACT "Kafka producer 압축과 protocol 버전"을 따른다. Kafka 4.1+·2.4 미만 실제 broker, LZ4 CPU 비용과 Pulse on/off 처리량은 미검증이다.

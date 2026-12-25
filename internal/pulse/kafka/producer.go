@@ -449,7 +449,8 @@ type worker struct {
 
 // dispatch seals due batches, fails expired ones and hands the rest to
 // broker workers, at most one batch per topic partition per job and at most
-// MaxRequestBytes per job. Batches without a known leader or whose worker
+// MaxRequestBytes per job; a batch larger than that gets a job of its own.
+// Batches without a known leader or whose worker
 // queue is full stay queued. It returns the next time the loop should wake.
 //
 // On secured connections a broker that refuses logins takes one job per

@@ -584,7 +584,7 @@ func TestConfigValidation(t *testing.T) {
 		{Bootstrap: []string{"x"}, Acks: 2},
 		{Bootstrap: []string{"x"}, Linger: -1},
 		{Bootstrap: []string{"x"}, BufferBytes: -1},
-		{Bootstrap: []string{"x"}, MaxRecordBytes: 2 << 20, MaxRequestBytes: 1 << 20},
+		{Bootstrap: []string{"x"}, MaxRecordBytes: MaxRecordLimit + 1},
 		{Bootstrap: []string{"x"}, Limits: Limits{MaxBrokers: -1}},
 		{Bootstrap: []string{"x"}, Limits: Limits{MaxTaggedFields: -1}},
 		{Bootstrap: []string{"x"}, Compression: "gzip"},

@@ -151,7 +151,7 @@ func TestConsoleSourceAfterClose(t *testing.T) {
 // queues included) appears in `debug queue` with the same name and value.
 func TestConsoleStatsIncludeServerStat(t *testing.T) {
 	original := newPulseSink
-	newPulseSink = func(pulse.Config, int16, func(kafka.ErrorEvent)) (pulse.Sink, *kafka.Producer, error) {
+	newPulseSink = func(pulse.Config, *PulseConfig, func(kafka.ErrorEvent)) (pulse.Sink, *kafka.Producer, error) {
 		return &memorySink{}, nil, nil
 	}
 	defer func() { newPulseSink = original }()

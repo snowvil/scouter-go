@@ -239,7 +239,8 @@ type fakeBroker struct {
 	// hooks (set before traffic; read under mu)
 	mu           sync.Mutex
 	produceError func(topic string, partition int32, corr int32) int16
-	metadataMode int // 0 normal, 1 oversized size prefix, 2 truncated body, 3 wrong correlation
+	produceSize  func(corr int32, size int) int16 // error code by batch size on the wire
+	metadataMode int                              // 0 normal, 1 oversized size prefix, 2 truncated body, 3 wrong correlation
 	conns        map[net.Conn]struct{}
 	received     []received
 	requests     map[int16]int
@@ -362,7 +363,7 @@ func (b *fakeBroker) serve(c net.Conn) {
 			return
 		}
 		size := int32(binary.BigEndian.Uint32(head[:]))
-		if size < 8 || size > 16<<20 {
+		if size < 8 || size > 32<<20 {
 			b.t.Errorf("fake broker %d: bad request size %d", b.node, size)
 			return
 		}
@@ -733,6 +734,9 @@ func (b *fakeBroker) handleProduce(version int16, corr int32, d *decoder) ([]byt
 			code := int16(0)
 			if b.produceError != nil {
 				code = b.produceError(name, index, corr)
+			}
+			if code == 0 && b.produceSize != nil {
+				code = b.produceSize(corr, size)
 			}
 			if code == 0 {
 				for _, r := range recs {

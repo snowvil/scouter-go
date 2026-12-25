@@ -573,8 +573,8 @@ func encodeProduceRequest(e *encoder, version, acks int16, timeoutMs int32, batc
 
 // batchWriter encodes batches for one connection and is owned by that
 // connection's single user. scratch is reused between batches (its capacity
-// stays bounded by the largest batch, <= MaxRequestBytes plus one LZ4 block of
-// worst-case expansion); the slice returned by encode is valid until the next
+// stays bounded by the largest batch, <= MaxRecordBytes or BatchBytes, plus one
+// LZ4 block of worst-case expansion); the slice returned by encode is valid until the next
 // call and is only ever copied synchronously into the request buffer. The
 // 16KiB LZ4 table is allocated on the first compressed batch, so metadata-only
 // connections never pay for it.

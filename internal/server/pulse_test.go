@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http/httptest"
 	"os"
@@ -36,9 +37,9 @@ func (m *memorySink) Enqueue(_ context.Context, rec pulse.Record) error {
 func TestRuntimePulseStream(t *testing.T) {
 	sink := &memorySink{}
 	original := newPulseSink
-	newPulseSink = func(cfg pulse.Config, acks int16, _ func(kafka.ErrorEvent)) (pulse.Sink, *kafka.Producer, error) {
-		if cfg.KafkaServers != "127.0.0.1:1" || cfg.TopicPartitionCount != 7 || acks != 1 {
-			t.Errorf("config not applied: %+v acks=%d", cfg, acks)
+	newPulseSink = func(cfg pulse.Config, opts *PulseConfig, _ func(kafka.ErrorEvent)) (pulse.Sink, *kafka.Producer, error) {
+		if cfg.KafkaServers != "127.0.0.1:1" || cfg.TopicPartitionCount != 7 || opts.Acks != 1 {
+			t.Errorf("config not applied: %+v acks=%d", cfg, opts.Acks)
 		}
 		return sink, nil, nil
 	}
@@ -121,7 +122,7 @@ func TestRuntimePulseStream(t *testing.T) {
 func TestRuntimePulseCountsXLogAheadOfServiceText(t *testing.T) {
 	sink := &memorySink{}
 	original := newPulseSink
-	newPulseSink = func(pulse.Config, int16, func(kafka.ErrorEvent)) (pulse.Sink, *kafka.Producer, error) {
+	newPulseSink = func(pulse.Config, *PulseConfig, func(kafka.ErrorEvent)) (pulse.Sink, *kafka.Producer, error) {
 		return sink, nil, nil
 	}
 	defer func() { newPulseSink = original }()
@@ -326,7 +327,7 @@ func (b *blockingSink) Enqueue(ctx context.Context, _ pulse.Record) error {
 func TestPulseDropEventRetriedWhenEventQueueFull(t *testing.T) {
 	sink := &blockingSink{release: make(chan struct{})}
 	original := newPulseSink
-	newPulseSink = func(pulse.Config, int16, func(kafka.ErrorEvent)) (pulse.Sink, *kafka.Producer, error) {
+	newPulseSink = func(pulse.Config, *PulseConfig, func(kafka.ErrorEvent)) (pulse.Sink, *kafka.Producer, error) {
 		return sink, nil, nil
 	}
 	defer func() { newPulseSink = original }()
@@ -387,4 +388,31 @@ func TestPulseDropEventRetriedWhenEventQueueFull(t *testing.T) {
 	}
 	close(sink.release)
 	released = true
+}
+
+// The record limit reaches the producer with and without Kafka security; not
+// set, it is the plugin's 1 MiB.
+func TestPulseRecordLimitReachesProducer(t *testing.T) {
+	conf, err := pulse.ParseJavaConfig(map[string]string{pulse.KeyKafkaServers: "127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, security := range []*PulseSecurity{nil, {TLS: true}} {
+		for limit, fits := range map[int]bool{0: false, 2 << 20: true} {
+			sink, producer, err := newPulseSink(conf, &PulseConfig{MaxRecordBytes: limit, Security: security}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = sink.Enqueue(context.Background(), pulse.Record{Topic: "t", Value: make([]byte, 3<<19)})
+			if fits && err != nil || !fits && !errors.Is(err, kafka.ErrRecordTooLarge) {
+				t.Errorf("limit %d, security %t: %v", limit, security != nil, err)
+			}
+			ended, cancel := context.WithCancel(context.Background())
+			cancel()
+			producer.Close(ended)
+		}
+	}
+	if _, _, err = newPulseSink(conf, &PulseConfig{MaxRecordBytes: kafka.MaxRecordLimit + 1}, nil); !errors.Is(err, kafka.ErrInvalidConfig) {
+		t.Errorf("above the range: %v", err)
+	}
 }
