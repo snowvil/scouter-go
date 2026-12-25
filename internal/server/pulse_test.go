@@ -145,9 +145,9 @@ func TestRuntimePulseCountsXLogAheadOfServiceText(t *testing.T) {
 		return &protocol.XLogPack{EndTime: time.Now().UnixMilli(), ObjHash: obj, Service: svc, TxID: txid, Elapsed: 12}
 	}
 	stats := func() pulse.QueueStats { return r.pulse.dispatcher.Stats().XLog }
-	waitDone := func(n uint64) {
+	waitStats := func(done func(pulse.QueueStats) bool) {
 		t.Helper()
-		for deadline := time.Now().Add(5 * time.Second); stats().Sent+stats().Filtered < n; time.Sleep(time.Millisecond) {
+		for deadline := time.Now().Add(5 * time.Second); !done(stats()); time.Sleep(time.Millisecond) {
 			if time.Now().After(deadline) {
 				t.Fatalf("stats %+v", stats())
 			}
@@ -155,10 +155,11 @@ func TestRuntimePulseCountsXLogAheadOfServiceText(t *testing.T) {
 	}
 	accept(&protocol.TextPack{XType: "object", Hash: obj, Text: "host/instance/pulse-app@node-1"})
 	accept(xlog(1))
-	waitDone(1)
+	// The last thing counted for a missing service text, after its event.
+	waitStats(func(s pulse.QueueStats) bool { return s.ServiceTextMissing == 1 })
 	accept(&protocol.TextPack{XType: "service", Hash: svc, Text: "GET /pulse/<id>"})
 	accept(xlog(2))
-	waitDone(2)
+	waitStats(func(s pulse.QueueStats) bool { return s.Sent+s.Filtered == 2 })
 
 	sink.mu.Lock()
 	records := append([]pulse.Record(nil), sink.records...)

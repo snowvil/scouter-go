@@ -141,10 +141,14 @@ type queueCounters struct {
 	filteredByStage                                            [filterStageCount]atomic.Uint64
 }
 
+// snapshot reads serviceTextMissing and textMissing before the counters they
+// are part of; workers add to them after those. So a snapshot taken while
+// workers run never shows either above its total.
 func (c *queueCounters) snapshot(pending int) QueueStats {
+	serviceTextMissing, textMissing := c.serviceTextMissing.Load(), c.textMissing.Load()
 	s := QueueStats{Enqueued: c.enqueued.Load(), Dropped: c.dropped.Load(), Sent: c.sent.Load(), Failed: c.failed.Load(),
 		Errors: c.errors.Load(), ShutdownDiscarded: c.shutdownDiscarded.Load(), Filtered: c.filtered.Load(), Pending: pending,
-		DroppedByBytes: c.droppedByBytes.Load(), ServiceTextMissing: c.serviceTextMissing.Load(), TextMissing: c.textMissing.Load()}
+		DroppedByBytes: c.droppedByBytes.Load(), ServiceTextMissing: serviceTextMissing, TextMissing: textMissing}
 	for i := range s.FilteredByStage {
 		s.FilteredByStage[i] = c.filteredByStage[i].Load()
 	}
@@ -477,12 +481,12 @@ func (d *Dispatcher) filteredOut(q *queue, stage FilterStage, txid int64, detail
 // excludedTransaction filters out a task at the transaction-extension stage.
 // transaction nil means the service text was not found.
 func (d *Dispatcher) excludedTransaction(q *queue, txid int64, transaction *string, service int32) {
-	detail := ""
-	if transaction == nil {
-		q.stats.serviceTextMissing.Add(1)
-		detail = missingText(TextService, service)
+	if transaction != nil {
+		d.filteredOut(q, FilterTransactionExtension, txid, "")
+		return
 	}
-	d.filteredOut(q, FilterTransactionExtension, txid, detail)
+	d.filteredOut(q, FilterTransactionExtension, txid, missingText(TextService, service))
+	q.stats.serviceTextMissing.Add(1)
 }
 
 // missingText is the filter Event detail of a dictionary miss.
@@ -618,10 +622,10 @@ func (d *Dispatcher) send(q *queue, topic, application string, txid int64, paylo
 		d.event(Event{Queue: q.name, Kind: "sink", TxID: txid, Detail: topic, Err: err})
 		return nil
 	}
+	q.stats.sent.Add(1)
 	if textMissing {
 		q.stats.textMissing.Add(1)
 	}
-	q.stats.sent.Add(1)
 	return nil
 }
 

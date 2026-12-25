@@ -96,11 +96,12 @@ golden으로 확정된 사실: Trace JSON key 순서는 `traceId … ignoreGloba
 이름(text)을 못 찾았을 때의 동작은 원본과 같다: 서비스 이름이 없으면 보내지 않고, 다시 찾지 않는다. 나머지 이름은 `null`이나 `**unlabeled**`로 보낸다. 아래 두 값은 세기만 하고 Kafka record와 기존 카운터는 바꾸지 않는다.
 
 - `ServiceTextMissing`: `FilteredByStage[transaction-extension]` 가운데 서비스 이름을 못 찾은 task 수. 나머지는 확장자 제외다. 새 단계를 만들지 않은 것은 원본의 단계 이름(golden `filtered_stage`)을 유지하기 위해서다.
-- `TextMissing`: `Sent` 가운데 스레드 이름·오류 문장이 `null`이거나(XLog), step 값에 `**unlabeled**:<type>:<hash>`가 있는(Profile) record 수. 한 record에 여럿이 있어도 1이고, sink가 거절한 record는 세지 않는다. hash 0은 Agent가 보낸 이름이 없다는 뜻이라 세지 않는다. dictionary에 공백 문자열이 있어 `**unlabeled**`가 된 것은 센다.
+- `TextMissing`: `Sent` 가운데 스레드 이름·오류 문장이 `null`이거나(XLog), step 값에 `**unlabeled**:<type>:<hash>`가 있는(Profile) record 수. 한 record에 여럿이 있어도 1이고, sink가 거절한 record는 세지 않는다. hash 0은 Agent가 보낸 이름이 없다는 뜻이라 세지 않는다. dictionary에 공백 문자열이 있어 `**unlabeled**`가 된 것은 센다. 서비스·스레드·오류의 공백 문자열은 못 찾은 것이 아니므로 그대로 보내고 두 값 모두에 세지 않는다.
+- 처리 중에 읽어도 두 값은 자기 전체(`FilteredByStage[transaction-extension]`, `Sent`)를 넘지 않는다. 올릴 때는 전체를 먼저, 읽을 때는 부분을 먼저 읽는다(`TestDispatcherStatsPartsNeverExceedTotals`).
 - object 이름을 못 찾은 task는 전처럼 `application-extract`에만 센다.
 - 필터 Event의 `Detail`에 이유와 hash를 적는다: `service text missing hash=<hash>`, `object text missing hash=<hash>`. 확장자 제외와 이름 형식 오류의 `Detail`은 전처럼 비어 있다. 요청 이름은 적지 않는다. 로그 gate와 양의 제한(debug일 때만, 1초 1건, 대기 64건)은 그대로다.
 - 노출: `/health`의 `pulse.dispatcher`와 종료 로그 `pulse=…`.
-- 검증: `TestDispatcherCountsMissingServiceText`, `TestDispatcherCountsSentRecordsWithMissingText`, `TestRuntimePulseCountsXLogAheadOfServiceText`(이름보다 먼저 온 XLog만 빠지고 이름이 온 뒤의 XLog는 전송).
+- 검증: `TestDispatcherCountsMissingServiceText`, `TestDispatcherCountsSentRecordsWithMissingText`, `TestDispatcherSendsBlankServiceText`, `TestRuntimePulseCountsXLogAheadOfServiceText`(이름보다 먼저 온 XLog만 빠지고 이름이 온 뒤의 XLog는 전송).
 
 ## profile text 날짜 규칙(재현한 Java 동작)
 

@@ -284,15 +284,21 @@ func TestDispatcherCountsSentRecordsWithMissingText(t *testing.T) {
 		{"thread missing", xlog(999, 0), 1},
 		{"error missing", xlog(300, 999), 1},
 		{"both missing count one record", xlog(999, 999), 1},
+		{"blank thread text is sent as is", xlog(301, 0), 0},
 		{"steps found", profile(&protocol.SQLStep{Hash: 500}, &protocol.SQLStep{Hash: 0}, &protocol.DumpStep{Stacks: []int32{0}}), 0},
 		{"message that looks unlabeled", profile(&protocol.MessageStep{Message: "**unlabeled**:sql:1"}), 0},
 		{"two steps missing count one record", profile(&protocol.SQLStep{Hash: 999}, &protocol.MethodStep{Hash: 999}), 1},
 		{"blank text", profile(&protocol.SQLStep{Hash: 501}), 1},
+		{"hashed message missing", profile(&protocol.HashedMessageStep{Hash: 999}), 1},
+		{"parameterized message found", profile(&protocol.ParameterizedMessageStep{Hash: 302, ParamString: "1"}), 0},
+		{"parameterized message missing", profile(&protocol.ParameterizedMessageStep{Hash: 999, ParamString: "1"}), 1},
 		{"stack frame missing", profile(&protocol.DumpStep{Stacks: []int32{999, 0}}), 1},
 	} {
 		for _, rejected := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/rejected=%t", c.name, rejected), func(t *testing.T) {
 				opts, dict, sink, _ := testOptions(t, nil)
+				dict.put("", TextHashMessage, 301, " ")
+				dict.put("", TextHashMessage, 302, "x=%s")
 				dict.put("", TextError, 400, "error text")
 				dict.put("", TextSQL, 500, "select 1")
 				dict.put("", TextSQL, 501, " ")
@@ -315,6 +321,81 @@ func TestDispatcherCountsSentRecordsWithMissingText(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A service whose text is found but blank is not a miss: it is sent as before.
+func TestDispatcherSendsBlankServiceText(t *testing.T) {
+	for _, text := range []string{"", " "} {
+		t.Run(fmt.Sprintf("%q", text), func(t *testing.T) {
+			opts, dict, sink, _ := testOptions(t, map[string]string{KeyNonSpringBasedApplications: "app"})
+			dict.put("", TextService, 204, text)
+			d, err := New(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.OfferXLog(xlogPack(100, 204, 1, 200))
+			d.OfferProfile(profilePack(100, 204, 1))
+			if err := d.Close(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			s := d.Stats()
+			for _, q := range []QueueStats{s.XLog, s.Profile} {
+				if q.Sent != 1 || q.Filtered != 0 || q.ServiceTextMissing != 0 || q.TextMissing != 0 {
+					t.Errorf("stats %+v", q)
+				}
+			}
+			for _, r := range sink.all() {
+				if !containsBytes(r.Value, fmt.Sprintf(`"transactionDictContent":%q`, text)) {
+					t.Errorf("record %s", r.Value)
+				}
+			}
+		})
+	}
+}
+
+// Stats taken while workers run never show a partial count above the count
+// it is part of.
+func TestDispatcherStatsPartsNeverExceedTotals(t *testing.T) {
+	const pairs = 20000
+	opts, _, _, _ := testOptions(t, map[string]string{KeyKafkaDispatchWorkerCount: "8", KeyKafkaDispatchQueueCapacity: fmt.Sprint(2 * pairs)})
+	d, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sentMissing, filtered := xlogPack(100, 202, 1, 200), xlogPack(100, 999, 2, 200)
+	sentMissing.ThreadNameHash = 999
+	closed := make(chan error, 1)
+	go func() {
+		for range pairs {
+			d.OfferXLog(sentMissing)
+			d.OfferXLog(filtered)
+		}
+		closed <- d.Close(context.Background())
+	}()
+	var snapshots, textAhead, serviceAhead int
+	for running := true; running; snapshots++ {
+		select {
+		case err := <-closed:
+			if err != nil {
+				t.Fatal(err)
+			}
+			running = false
+		default:
+		}
+		s := d.Stats().XLog
+		if s.TextMissing > s.Sent {
+			textAhead++
+		}
+		if s.ServiceTextMissing > s.FilteredByStage[FilterTransactionExtension] {
+			serviceAhead++
+		}
+	}
+	if textAhead+serviceAhead != 0 {
+		t.Errorf("of %d snapshots, TextMissing > Sent in %d, ServiceTextMissing > its stage in %d", snapshots, textAhead, serviceAhead)
+	}
+	if s := d.Stats().XLog; s.Sent == 0 || s.TextMissing != s.Sent || s.ServiceTextMissing == 0 || s.ServiceTextMissing != s.FilteredByStage[FilterTransactionExtension] {
+		t.Errorf("final stats %+v", s)
 	}
 }
 
