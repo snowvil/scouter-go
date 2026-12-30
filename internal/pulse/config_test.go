@@ -92,9 +92,9 @@ func TestParseJavaConfigNormalization(t *testing.T) {
 	if _, err := ParseJavaConfig(map[string]string{KeyRebaseTransactionApps: "a|/|2,A|/|3"}); !errors.Is(err, ErrConfig) {
 		t.Fatal("duplicate rebase key accepted (Collectors.toMap would throw)", err)
 	}
-	empty, err := ParseJavaConfig(map[string]string{KeyExcludeApplications: ""})
-	if err != nil || !reflect.DeepEqual(empty.ExcludeApplications, toSet([]string{""})) {
-		t.Fatal("present-but-empty value must parse as Java \"\".split(\",\")", empty.ExcludeApplications, err)
+	empty, err := ParseJavaConfig(map[string]string{KeyExcludeApplications: "", KeyNonSpringBasedApplications: " ,", KeyRebaseTransactionApps: "|/|3"})
+	if err != nil || len(empty.ExcludeApplications) != 0 || len(empty.NonSpringBasedApps) != 0 || len(empty.RebaseTransactionApps) != 0 {
+		t.Fatal("a blank entry must name no application", empty, err)
 	}
 }
 
@@ -114,12 +114,12 @@ func TestFilters(t *testing.T) {
 			t.Errorf("IsExcludeTransaction(%v)=%v want %v", in, got, want)
 		}
 	}
-	// application exclusion: extracted application is matched without lowercase.
-	if !cfg.IsExcludeApplication("excluded-app") || cfg.IsExcludeApplication("Excluded-App") {
+	// application exclusion ignores case.
+	if !cfg.IsExcludeApplication("excluded-app") || !cfg.IsExcludeApplication("Excluded-App") {
 		t.Fatal("application exclusion casing")
 	}
 	// Spring-based application check
-	if cfg.IsSpringBasedApplication("gateway-app") || !cfg.IsSpringBasedApplication("other") || !cfg.IsSpringBasedApplication("GATEWAY-APP") {
+	if cfg.IsSpringBasedApplication("gateway-app") || !cfg.IsSpringBasedApplication("other") || cfg.IsSpringBasedApplication("GATEWAY-APP") {
 		t.Fatal("spring-based detection")
 	}
 	cfg.EnableSpringURIFilter = false
@@ -132,7 +132,7 @@ func TestFilters(t *testing.T) {
 			t.Errorf("springURIFiltered(%q)=%v want %v", in, got, want)
 		}
 	}
-	// HTTP status drop: application trimmed+lowercased only here; status<=0 never drops.
+	// HTTP status drop: status<=0 never drops.
 	cases := []struct {
 		app    string
 		status int32
@@ -194,5 +194,65 @@ func TestRebaseAndGlobalFilter(t *testing.T) {
 	tr.RemoveAfter(global)
 	if *tr.TransactionDictContent != "/api" || tr.TransactionDictID != -1957600919 {
 		t.Fatal(*tr.TransactionDictContent, tr.TransactionDictID)
+	}
+}
+
+// The application name is compared without case and surrounding blanks by every
+// application rule. The
+// letters whose lower case depends on the language or on the neighbours follow
+// the one-character mapping: U+0130 becomes "i" and U+03A3 always U+03C3.
+func TestApplicationRulesIgnoreCase(t *testing.T) {
+	cases := []struct {
+		configured, application string
+		want                    bool
+	}{
+		{"order-api", "order-api", true},
+		{"Order-API", "Order-API", true},
+		{"order-api", "ORDER-API", true},
+		{"ORDER-API", "order-api", true},
+		{" Order-API ", "oRdEr-ApI", true},
+		{"order-api", "order-api2", false},
+		{"order-api", "Order_API", false},
+		{"order-api", " order-api", true},
+		{"order-api", "Order-API\t ", true},
+		{"order-api", "order -api", false}, // only the ends are trimmed
+		{"", " ", false},                   // an empty setting names no application
+		{"", "order-api", false},
+		{"", "Order-API", false},
+		{"주문-API", "주문-api", true},
+		{"주문-api", "결제-api", false},
+		{"INFO-API", "info-api", true},
+		{"info-api", "INFO-API", true},
+		{"info-api", "\u0130NFO-API", true},        // capital I with dot
+		{"info-api", "\u0131nfo-api", false},       // small dotless i
+		{"\u0130nfo-api", "\u0130nfo-api", true},   // same spelling
+		{"i\u0307nfo-api", "\u0130nfo-api", false}, // full mapping, not used
+		{"ΟΔΟΣ", "οδοσ", true},
+		{"ΟΔΟΣ", "οδος", false}, // final sigma is another letter
+		{"STRASSE", "straße", false},
+		{"\u212Aafka-api", "kafka-api", true}, // Kelvin sign
+	}
+	for _, c := range cases {
+		cfg, err := ParseJavaConfig(map[string]string{
+			KeyExcludeApplications:        c.configured,
+			KeyNonSpringBasedApplications: c.configured,
+			KeyRebaseTransactionApps:      c.configured + "|/|3",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cfg.IsExcludeApplication(c.application); got != c.want {
+			t.Errorf("exclude %+q for %+q = %v", c.configured, c.application, got)
+		}
+		if got := !cfg.IsSpringBasedApplication(c.application); got != c.want {
+			t.Errorf("non-Spring %+q for %+q = %v", c.configured, c.application, got)
+		}
+		if _, got := cfg.RebaseConditionFor(c.application); got != c.want {
+			t.Errorf("rebase %+q for %+q = %v", c.configured, c.application, got)
+		}
+		cfg.DropHTTPStatusRules = parseHTTPStatusRules(c.configured + "|404")
+		if got := cfg.IsDropHTTPStatus(c.application, 404); got != c.want {
+			t.Errorf("HTTP status %+q for %+q = %v", c.configured, c.application, got)
+		}
 	}
 }

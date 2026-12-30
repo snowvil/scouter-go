@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/snowvil/scouter-go/internal/config"
 	"github.com/snowvil/scouter-go/internal/protocol"
 	"github.com/snowvil/scouter-go/internal/pulse"
 	"github.com/snowvil/scouter-go/internal/pulse/kafka"
@@ -256,6 +257,94 @@ func TestPulseAppFilterWarnings(t *testing.T) {
 	values[pulse.KeyNonSpringBasedApplications] = "app-a"
 	if got := pulseAppFilterWarnings(values, true); len(got) != 0 {
 		t.Fatal(got)
+	}
+}
+
+func TestPulseRebaseEntryWarnings(t *testing.T) {
+	const (
+		form      = " is ignored: it is not application|delimiter|number"
+		number    = " is ignored: its last part is not a number"
+		name      = " is ignored: its application name is blank"
+		delimiter = " is ignored: its delimiter is blank"
+	)
+	for _, c := range []struct {
+		value string
+		want  []string
+	}{
+		{"", nil},
+		{" , ,", nil},
+		{"app-a|/|3", nil},
+		{"app-a|/|3,, App-B|-|2 ,", nil},
+		{"|/|3", []string{"1" + name}},
+		{"app-a|/|3,, \u00a0|/|3,app-b,|/|2", []string{"3" + name, "4" + form, "5" + name}},
+		{"a|/,a|/|2|z,||", []string{"1" + form, "2" + form, "3" + form}},
+		{"a|/|n", []string{"1" + number}},
+		{"app-a| |2,app-b||2,app-c|\u00a0|1", []string{"1" + delimiter, "2" + delimiter, "3" + delimiter}},
+	} {
+		conf, err := pulse.ParseJavaConfig(map[string]string{pulse.KeyRebaseTransactionApps: c.value})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := pulseRebaseEntryWarnings(conf.SkippedRebaseEntries)
+		if len(got) != len(c.want) {
+			t.Errorf("%q: %q", c.value, got)
+			continue
+		}
+		for i, want := range c.want {
+			if want = "WARNING: pulse: " + pulse.KeyRebaseTransactionApps + " entry " + want; got[i] != want {
+				t.Errorf("%q: %q want %q", c.value, got[i], want)
+			}
+		}
+	}
+	conf, err := pulse.ParseJavaConfig(nil)
+	if err != nil || len(pulseRebaseEntryWarnings(conf.SkippedRebaseEntries)) != 0 {
+		t.Fatal(conf.SkippedRebaseEntries, err)
+	}
+}
+
+// A "\" left at the end of the rebase setting joins the next line of
+// scouter.conf to its last entry. The runtime warns of that entry once, when it
+// opens, without its text: the line can hold a password.
+func TestRuntimePulseRebaseWarningHidesSetting(t *testing.T) {
+	const secret = "synthetic-secret"
+	for _, c := range []struct{ name, rebase, password, want string }{
+		{"own entry", "app-a|/|3,", secret, "entry 2 is ignored: it is not application|delimiter|number"},
+		{"joined to the number", "app-a|/|3", secret, "entry 1 is ignored: its last part is not a number"},
+		{"password with separators", "app-a|/|3,", secret + "| |2", "entry 2 is ignored: its delimiter is blank"},
+		{"password with a comma", "app-a|/|3,", "x," + secret, "entry 3 is ignored: it is not application|delimiter|number"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			log.SetOutput(&logs)
+			defer log.SetOutput(os.Stderr)
+			path := filepath.Join(t.TempDir(), "scouter.conf")
+			text := pulse.KeyKafkaServers + "=127.0.0.1:1\n" + pulse.KeyRebaseTransactionApps + "=" + c.rebase + "\\\nsynthetic_password=" + c.password + "\n"
+			if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+				t.Fatal(err)
+			}
+			store, err := config.Open(path, config.Options{RestartKeys: pulse.JavaKeys()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			values := store.Current().Values(pulse.JavaKeys())
+			if !strings.Contains(values[pulse.KeyRebaseTransactionApps], secret) {
+				t.Fatalf("the next line was not joined: %q", values)
+			}
+			r, err := Open(Config{Directory: t.TempDir(), Location: time.UTC, UDP: "127.0.0.1:0", TCP: "127.0.0.1:0", Username: "admin", Password: "admin", CounterXML: []byte("<Counters/>"), Pulse: &PulseConfig{Values: values}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
+			out := logs.String()
+			if strings.Count(out, "WARNING: pulse: "+pulse.KeyRebaseTransactionApps+" "+c.want+"\n") != 1 {
+				t.Errorf("no warning %q:\n%s", c.want, out)
+			}
+			if strings.Contains(out, secret) || strings.Contains(out, "synthetic_password") {
+				t.Errorf("the setting reached the log:\n%s", out)
+			}
+		})
 	}
 }
 

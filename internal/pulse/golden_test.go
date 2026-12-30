@@ -146,6 +146,34 @@ func loadGolden(t *testing.T) (*goldenFile, *goldenMetadata) {
 	return &g, &m
 }
 
+// applyIntendedDifference replaces the Java outcome of the two cases whose
+// application has a capital letter: the original applies no exclusion or rebase
+// rule to it, Go does (CONTRACT.md). The golden file itself keeps the Java
+// outcome, which is checked here so that the exception cannot outlive it.
+func applyIntendedDifference(t *testing.T, c *goldenCase) {
+	t.Helper()
+	switch c.ID {
+	case "trace-exclude-app-case-variant":
+		if !c.Result.Sent {
+			t.Fatal("the Java outcome is no longer a sent record")
+		}
+		stage := FilterApplication.String()
+		c.Result.Sent, c.Result.Record, c.Result.FilteredStage = false, nil, &stage
+	case "rebase-app-case-not-normalized":
+		value := mustHex(t, c.Result.Record.ValueHex)
+		for _, change := range [][2]string{
+			{fmt.Sprintf(`"transactionDictId":%d,`, TransactionHash("a-b-c-d")), fmt.Sprintf(`"transactionDictId":%d,`, TransactionHash("a-b"))},
+			{`"transactionDictContent":"a-b-c-d"`, `"transactionDictContent":"a-b"`},
+		} {
+			if bytes.Count(value, []byte(change[0])) != 1 {
+				t.Fatalf("the Java record has no %s", change[0])
+			}
+			value = bytes.Replace(value, []byte(change[0]), []byte(change[1]), 1)
+		}
+		c.Result.Record.ValueHex = hex.EncodeToString(value)
+	}
+}
+
 func mustHex(t *testing.T, s string) []byte {
 	t.Helper()
 	b, err := hex.DecodeString(s)
@@ -198,6 +226,7 @@ func TestJavaGoldenRecords(t *testing.T) {
 		}
 		for _, c := range cases {
 			ok := t.Run(profile+"/"+c.ID, func(t *testing.T) {
+				applyIntendedDifference(t, &c)
 				for _, e := range c.Input.Dictionary {
 					dict.put("", e.Type, e.Hash, e.Text)
 				}

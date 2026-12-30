@@ -47,13 +47,15 @@ func TestExtractApplication(t *testing.T) {
 		{"//app", true, "app", true},
 		{"/host/app@1/", true, "app", true}, // trailing empty element removed
 		{" /host/ app @1", true, " app ", true},
-		{"host/app@1", false, "", false}, // dictionary miss (Java NullPointerException)
-		{"host/app@1", true, "", false},  // length 2: Java ArrayIndexOutOfBoundsException
-		{"noslash", true, "", false},     // length 1: Java returns ""
-		{"", true, "", false},            // length 1: Java returns ""
-		{"/a//b", true, "", false},       // element 2 is "" -> "" (isEmpty)
-		{"/h/@1", true, "", false},       // leading "@" -> ""
-		{"/h/@@", true, "", false},       // only "@": zero-length split (Java exception)
+		{"host/app@1", false, "", false},          // dictionary miss (Java NullPointerException)
+		{"host/app@1", true, "", false},           // length 2: Java ArrayIndexOutOfBoundsException
+		{"noslash", true, "", false},              // length 1: Java returns ""
+		{"", true, "", false},                     // length 1: Java returns ""
+		{"/a//b", true, "", false},                // element 2 is "" -> "" (isEmpty)
+		{"/h/@1", true, "", false},                // leading "@" -> ""
+		{"/h/ \t\u00a0\u3000@1", true, "", false}, // blanks only (Java sends it)
+		{"/h/\u200b@1", true, "\u200b", true},     // zero width space is no blank
+		{"/h/@@", true, "", false},                // only "@": zero-length split (Java exception)
 		{"/h/한글@1", true, "한글", true},
 	}
 	for _, c := range cases {

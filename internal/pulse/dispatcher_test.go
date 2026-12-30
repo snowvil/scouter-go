@@ -3,9 +3,11 @@ package pulse
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -197,6 +199,126 @@ func TestDispatcherRecordsAndFilters(t *testing.T) {
 	}
 	if _, ok := byKey["dev-pulse-scouter-xlog-profile/0000000000000000"]; !ok {
 		t.Fatal("txid 0 profile must not be filtered by the status map")
+	}
+}
+
+// Rules find an application whatever its case and surrounding blanks, texts are looked for in a
+// transaction name as written, and the application that is sent, with the
+// partition computed from it, stays as the Agent wrote it. conf leaves out the
+// common key prefix; settings that a case does not name keep their defaults.
+func TestDispatcherRuleCase(t *testing.T) {
+	cases := []struct {
+		name, conf, application, transaction string
+		status                               int32
+		sent                                 string // transaction sent; empty when skipped or refused
+		skipped                              FilterStage
+		refused                              bool
+	}{
+		{name: "exclude-written-upper", conf: "exclude_applications=Order-API", application: "order-api", transaction: "/a<GET>", status: 200, skipped: FilterApplication},
+		{name: "exclude-received-upper", conf: "exclude_applications=order-api", application: "Order-API", transaction: "/a<GET>", status: 200, skipped: FilterApplication},
+		{name: "exclude-both-upper", conf: "exclude_applications=Order-API", application: "Order-API", transaction: "/a<GET>", status: 200, skipped: FilterApplication},
+		{name: "exclude-other", conf: "exclude_applications=Order-API", application: "order-api-2", transaction: "/a<GET>", status: 200, sent: "/a<GET>"},
+		{name: "raw-address", conf: "non_spring_based_applications=", application: "Order-API", transaction: "/orders/17", status: 200, skipped: FilterSpringURI},
+		{name: "not-spring-written-upper", conf: "non_spring_based_applications=Order-API", application: "order-api", transaction: "/orders/17", status: 200, sent: "/orders/17"},
+		{name: "not-spring-received-upper", conf: "non_spring_based_applications=order-api", application: "ORDER-API", transaction: "/orders/17", status: 200, sent: "/orders/17"},
+		{name: "cut-written-upper", conf: "rebase_transaction_applications=Gateway|/|3", application: "gateway", transaction: "/v1/orders/17<GET>", status: 200, sent: "/v1/orders"},
+		{name: "cut-received-upper", conf: "rebase_transaction_applications=gateway|/|3", application: "GATEWAY", transaction: "/v1/orders/17<GET>", status: 200, sent: "/v1/orders"},
+		{name: "cut-delimiter-as-written", conf: "rebase_transaction_applications=gateway|Id|2", application: "gateway", transaction: "aIdbIdc", status: 200, sent: "aIdb"},
+		{name: "cut-delimiter-other-case", conf: "rebase_transaction_applications=gateway|Id|2", application: "gateway", transaction: "aidbidc", status: 200, sent: "aidbidc"},
+		{name: "cut-twice-in-other-case", conf: "rebase_transaction_applications=Gateway|/|3,gateway|/|4", application: "gateway", transaction: "/a<GET>", status: 200, refused: true},
+		{name: "after-as-written", conf: "rebase_transaction_global_filter=$$Proxy", application: "shop", transaction: "Order$$Proxy12", status: 200, sent: "Order"},
+		{name: "after-other-case", conf: "rebase_transaction_global_filter=$$Proxy", application: "shop", transaction: "Order$$proxy12", status: 200, sent: "Order$$proxy12"},
+		{name: "after-usual", application: "shop", transaction: "Order$$Lambda@1f", status: 200, sent: "Order"},
+		{name: "status-written-upper", conf: "drop_http_status_rules=Order-API|404", application: "order-api", transaction: "/a<GET>", status: 404, skipped: FilterHTTPStatus},
+		{name: "status-received-upper", conf: "drop_http_status_rules=order-api|404", application: "Order-API", transaction: "/a<GET>", status: 404, skipped: FilterHTTPStatus},
+		{name: "status-class-upper", conf: "drop_http_status_rules=*|5XX", application: "shop", transaction: "/a<GET>", status: 503, skipped: FilterHTTPStatus},
+		{name: "extension-written-upper", conf: "exclude_transaction_extensions=WOFF", application: "shop", transaction: "/a.woff", status: 200, skipped: FilterTransactionExtension},
+		{name: "extension-received-upper", conf: "exclude_transaction_extensions=woff", application: "shop", transaction: "/a.WOFF", status: 200, skipped: FilterTransactionExtension},
+		{name: "space-exclude", conf: "exclude_applications=order-api", application: "\u0020Order-API\u0020", transaction: "/a<GET>", status: 200, skipped: FilterApplication},
+		{name: "space-not-spring", conf: "non_spring_based_applications=order-api", application: "\u0020order-api", transaction: "/orders/17", status: 200, sent: "/orders/17"},
+		{name: "space-cut", conf: "rebase_transaction_applications=gateway|/|3", application: "gateway\u0020", transaction: "/v1/orders/17<GET>", status: 200, sent: "/v1/orders"},
+		{name: "space-status", conf: "drop_http_status_rules=order-api|404", application: "\u0020order-api\u0020", transaction: "/a<GET>", status: 404, skipped: FilterHTTPStatus},
+		{name: "space-tab", conf: "exclude_applications=order-api", application: "\u0009order-api", transaction: "/a<GET>", status: 200, skipped: FilterApplication},
+		{name: "space-unicode", conf: "exclude_applications=order-api", application: "\u00a0order-api\u3000", transaction: "/a<GET>", status: 200, skipped: FilterApplication},
+		{name: "space-next-line", conf: "exclude_applications=order-api", application: "order-api\u0085", transaction: "/a<GET>", status: 200, skipped: FilterApplication},
+		{name: "space-written-unicode", conf: "exclude_applications=\u00a0order-api", application: "order-api", transaction: "/a<GET>", status: 200, skipped: FilterApplication},
+		{name: "space-zero-width-is-not", conf: "exclude_applications=order-api", application: "\u200border-api", transaction: "/a<GET>", status: 200, sent: "/a<GET>"},
+		{name: "space-control-is-not", conf: "exclude_applications=order-api", application: "\u001corder-api", transaction: "/a<GET>", status: 200, sent: "/a<GET>"},
+		{name: "space-is-kept-when-sent", application: "\u0020Shop\u0020", transaction: "/a<GET>", status: 200, sent: "/a<GET>"},
+		{name: "dotted-i-written", conf: "exclude_applications=\u0130-api", application: "i-api", transaction: "/a<GET>", status: 200, skipped: FilterApplication},
+		{name: "dotted-i-received", conf: "exclude_applications=i-api", application: "\u0130-api", transaction: "/a<GET>", status: 200, skipped: FilterApplication},
+		{name: "sigma-each-letter", conf: "exclude_applications=\u03a3\u039f\u03a3", application: "\u03c3\u03bf\u03c3", transaction: "/a<GET>", status: 200, skipped: FilterApplication},
+		{name: "sigma-final-is-other", conf: "exclude_applications=\u03a3\u039f\u03a3", application: "\u03c3\u03bf\u03c2", transaction: "/a<GET>", status: 200, sent: "/a<GET>"},
+		{name: "blank-exclude-empty", conf: "exclude_applications=", application: "\u0020\u0020", transaction: "/a<GET>", status: 200, skipped: FilterExtractFail},
+		{name: "blank-exclude-not-set", application: "\u0020\u0020", transaction: "/a<GET>", status: 200, skipped: FilterExtractFail},
+		{name: "blank-exclude-set", conf: "exclude_applications=order-api", application: "\u0009", transaction: "/a<GET>", status: 200, skipped: FilterExtractFail},
+		{name: "blank-unicode", application: "\u00a0\u3000", transaction: "/a<GET>", status: 200, skipped: FilterExtractFail},
+		{name: "empty-name", application: "", transaction: "/a<GET>", status: 200, skipped: FilterExtractFail},
+		{name: "cut-without-application", conf: "rebase_transaction_applications=|/|3,|/|4", application: "shop", transaction: "/v1/orders/17<GET>", status: 200, sent: "/v1/orders/17<GET>"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			values := map[string]string{}
+			if key, value, ok := strings.Cut(c.conf, "="); ok {
+				values["ext_plugin_pulse_"+key] = value
+			}
+			cfg, err := ParseJavaConfig(values)
+			if c.refused {
+				if !errors.Is(err, ErrConfig) {
+					t.Fatalf("configuration accepted: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts, dict, sink, _ := testOptions(t, nil)
+			opts.Config = cfg
+			dict.put("", TextObject, 110, "/host/"+c.application+"@1")
+			dict.put("", TextService, 210, c.transaction)
+			d, err := New(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.OfferXLog(xlogPack(110, 210, 1, c.status))
+			queues := []func(Stats) QueueStats{func(s Stats) QueueStats { return s.XLog }}
+			if c.skipped != FilterHTTPStatus || c.sent != "" { // a profile has no status
+				d.OfferProfile(profilePack(110, 210, 2))
+				queues = append(queues, func(s Stats) QueueStats { return s.Profile })
+			}
+			if err := d.Close(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			records := sink.all()
+			if c.sent == "" {
+				for _, queue := range queues {
+					if q := queue(d.Stats()); q.Filtered != 1 || q.FilteredByStage[c.skipped] != 1 {
+						t.Errorf("stats %+v", q)
+					}
+				}
+				if len(records) != 0 {
+					t.Errorf("%d records sent", len(records))
+				}
+				return
+			}
+			if len(records) != 2 {
+				t.Fatalf("%d records sent, stats %+v", len(records), d.Stats())
+			}
+			for _, r := range records {
+				var value struct {
+					Content string `json:"transactionDictContent"`
+				}
+				if err := json.Unmarshal(r.Value, &value); err != nil {
+					t.Fatal(err)
+				}
+				if value.Content != c.sent {
+					t.Errorf("%s: transaction %q", r.Topic, value.Content)
+				}
+				if string(r.Headers[2].Value) != c.application || r.Partition != Partition(c.application, cfg.TopicPartitionCount) {
+					t.Errorf("%s: application %q partition %d", r.Topic, r.Headers[2].Value, r.Partition)
+				}
+			}
+		})
 	}
 }
 

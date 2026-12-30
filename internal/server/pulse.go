@@ -185,6 +185,9 @@ func (r *Runtime) openPulseStrict(cfg *PulseConfig, lookup pulse.TextLookup, loc
 	for _, w := range pulseAppFilterWarnings(cfg.Values, conf.EnableSpringURIFilter) {
 		log.Print(w)
 	}
+	for _, w := range pulseRebaseEntryWarnings(conf.SkippedRebaseEntries) {
+		log.Print(w)
+	}
 	return nil
 }
 
@@ -229,6 +232,17 @@ func pulseAppFilterWarnings(values map[string]string, springFilter bool) []strin
 		if _, ok := values[f.key]; !ok {
 			out = append(out, fmt.Sprintf("WARNING: pulse: %s is not set: %s (the original plugin default listed deployment-specific names; set %s= to leave it empty)", f.key, f.effect, f.key))
 		}
+	}
+	return out
+}
+
+// pulseRebaseEntryWarnings names each rebase entry that makes no rule; the
+// original skips a malformed one silently. The text of the setting must not
+// reach the log (pulse.SkippedEntry).
+func pulseRebaseEntryWarnings(skipped []pulse.SkippedEntry) []string {
+	var out []string
+	for _, s := range skipped {
+		out = append(out, fmt.Sprintf("WARNING: pulse: %s entry %d is ignored: %s", pulse.KeyRebaseTransactionApps, s.Position, s.Reason))
 	}
 	return out
 }

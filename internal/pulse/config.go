@@ -64,6 +64,14 @@ type RebaseCondition struct {
 	Index     int32
 }
 
+// SkippedEntry is an entry of a comma-separated setting that makes no rule. It
+// does not hold the text of the entry: a "\" left at the end of the setting
+// joins the next line of the file to it, which can be a password.
+type SkippedEntry struct {
+	Position int // from 1, blank entries included
+	Reason   string
+}
+
 // HTTPStatusDropRule is the plugin HTTP status drop rule:
 // Application is "*" or a trimmed lowercase name; either Exact or Class is set.
 type HTTPStatusDropRule struct {
@@ -89,10 +97,12 @@ func (r HTTPStatusDropRule) String() string {
 	return r.Application + "|" + strconv.Itoa(int(*r.Class)) + "xx"
 }
 
-// Config holds the parsed plugin settings. Set values are already
-// trimmed and lowercased as the Java static initializer does; extracted
-// application names are compared without normalization except for HTTP status
-// rules.
+// Config holds the parsed plugin settings. Application names and extensions are
+// already trimmed and lowercased. The application rules trim and lowercase the
+// extracted name for the lookup only (ruleApplication), so the name that is sent
+// stays as received. The original does so for HTTP status rules only and never
+// matches a name with a capital letter elsewhere; the difference is intended
+// (CONTRACT.md).
 type Config struct {
 	KafkaServers            string
 	XLogMetaTopic           string
@@ -106,10 +116,19 @@ type Config struct {
 	ExcludeTransactionExts  map[string]struct{}
 	ExcludeApplications     map[string]struct{}
 	RebaseTransactionApps   map[string]RebaseCondition
+	SkippedRebaseEntries    []SkippedEntry
 	RebaseTransactionGlobal []string
 	EnableSpringURIFilter   bool
 	NonSpringBasedApps      map[string]struct{}
 	DropHTTPStatusRules     []HTTPStatusDropRule
+}
+
+// applicationSet is the set of configured application names. A blank entry, such
+// as the one of a setting left empty ("key="), names no application.
+func applicationSet(values []string) map[string]struct{} {
+	out := toSet(values)
+	delete(out, "")
+	return out
 }
 
 func toSet(values []string) map[string]struct{} {
@@ -157,37 +176,65 @@ func javaBool(values map[string]string, key string, fallback bool) bool {
 // splitTrimLower is Arrays.stream(value.split(",")).map(trim).map(toLowerCase).
 // Java String.split drops trailing empty elements; an empty input yields [""].
 func splitTrimLower(value string) []string {
-	parts := javaSplit(value, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		out = append(out, strings.ToLower(strings.TrimSpace(p)))
+	out := splitTrim(value)
+	for i, v := range out {
+		out[i] = strings.ToLower(v)
 	}
 	return out
 }
 
-func parseRebaseEntries(entries []string) (map[string]RebaseCondition, error) {
+// splitTrim is splitTrimLower with the case as written, for texts that are
+// looked for in transaction names.
+func splitTrim(value string) []string {
+	out := javaSplit(value, ",")
+	for i, v := range out {
+		out[i] = strings.TrimSpace(v)
+	}
+	return out
+}
+
+// parseRebaseEntries returns the rules and the entries that make none. A blank
+// entry (an empty setting, a trailing comma) is in neither.
+func parseRebaseEntries(entries []string) (map[string]RebaseCondition, []SkippedEntry, error) {
 	out := make(map[string]RebaseCondition)
-	for _, entry := range entries {
-		if !strings.Contains(entry, "|") {
+	var skipped []SkippedEntry
+	for i, entry := range entries {
+		if entry == "" {
 			continue
+		}
+		skip := func(reason string) {
+			skipped = append(skipped, SkippedEntry{Position: i + 1, Reason: reason})
 		}
 		parts := javaSplit(entry, "|")
 		if len(parts) != 3 {
+			skip("it is not application|delimiter|number")
 			continue
 		}
 		index, err := strconv.ParseInt(strings.TrimSpace(parts[2]), 10, 32)
 		if err != nil {
+			skip("its last part is not a number")
 			continue
 		}
-		name := strings.TrimSpace(parts[0])
+		name := ruleApplication(parts[0])
+		if name == "" {
+			skip("its application name is blank")
+			continue
+		}
+		delimiter := strings.TrimSpace(parts[1])
+		if delimiter == "" {
+			// It is found at the start of every name, so the original empties
+			// every transaction name of the application.
+			skip("its delimiter is blank")
+			continue
+		}
 		if _, dup := out[name]; dup {
 			// Collectors.toMap throws IllegalStateException on duplicate keys,
 			// which fails the Java static initializer; surface it explicitly.
-			return nil, fmt.Errorf("%w: duplicate rebase application %q", ErrConfig, name)
+			return nil, nil, fmt.Errorf("%w: duplicate rebase application %q", ErrConfig, name)
 		}
-		out[name] = RebaseCondition{Delimiter: strings.TrimSpace(parts[1]), Index: int32(index)}
+		out[name] = RebaseCondition{Delimiter: delimiter, Index: int32(index)}
 	}
-	return out, nil
+	return out, skipped, nil
 }
 
 func parseHTTPStatusRules(value string) []HTTPStatusDropRule {
@@ -257,26 +304,26 @@ func ParseJavaConfig(values map[string]string) (Config, error) {
 		cfg.ExcludeTransactionExts = toSet(defaultExcludeTransactionExtensions)
 	}
 	if v, ok := values[KeyExcludeApplications]; ok {
-		cfg.ExcludeApplications = toSet(splitTrimLower(v))
+		cfg.ExcludeApplications = applicationSet(splitTrimLower(v))
 	} else {
 		cfg.ExcludeApplications = toSet(defaultExcludeApplications)
 	}
 	var err error
 	if v, ok := values[KeyRebaseTransactionApps]; ok {
-		cfg.RebaseTransactionApps, err = parseRebaseEntries(splitTrimLower(v))
+		cfg.RebaseTransactionApps, cfg.SkippedRebaseEntries, err = parseRebaseEntries(splitTrim(v))
 	} else {
-		cfg.RebaseTransactionApps, err = parseRebaseEntries(defaultRebaseTransactionApps)
+		cfg.RebaseTransactionApps, cfg.SkippedRebaseEntries, err = parseRebaseEntries(defaultRebaseTransactionApps)
 	}
 	if err != nil {
 		return Config{}, err
 	}
 	if v, ok := values[KeyRebaseTransactionGlobal]; ok {
-		cfg.RebaseTransactionGlobal = uniqueStrings(splitTrimLower(v))
+		cfg.RebaseTransactionGlobal = uniqueStrings(splitTrim(v))
 	} else {
 		cfg.RebaseTransactionGlobal = uniqueStrings(defaultRebaseTransactionGlobal)
 	}
 	if v, ok := values[KeyNonSpringBasedApplications]; ok {
-		cfg.NonSpringBasedApps = toSet(splitTrimLower(v))
+		cfg.NonSpringBasedApps = applicationSet(splitTrimLower(v))
 	} else {
 		cfg.NonSpringBasedApps = toSet(defaultNonSpringBasedApplications)
 	}
@@ -323,10 +370,15 @@ func (c Config) IsExcludeTransaction(transaction *string) bool {
 	return excluded
 }
 
-// IsExcludeApplication is the plugin application exclusion; the
-// application is compared as extracted.
+// ruleApplication is the form in which every application rule compares names:
+// without surrounding blanks and with each letter in lower case.
+func ruleApplication(application string) string {
+	return strings.ToLower(strings.TrimSpace(application))
+}
+
+// IsExcludeApplication is the plugin application exclusion.
 func (c Config) IsExcludeApplication(application string) bool {
-	_, excluded := c.ExcludeApplications[application]
+	_, excluded := c.ExcludeApplications[ruleApplication(application)]
 	return excluded
 }
 
@@ -335,26 +387,25 @@ func (c Config) IsSpringBasedApplication(application string) bool {
 	if !c.EnableSpringURIFilter {
 		return false
 	}
-	_, nonSpring := c.NonSpringBasedApps[application]
+	_, nonSpring := c.NonSpringBasedApps[ruleApplication(application)]
 	return !nonSpring
 }
 
 // RebaseConditionFor returns the rebase condition for an application.
 func (c Config) RebaseConditionFor(application string) (RebaseCondition, bool) {
-	cond, ok := c.RebaseTransactionApps[application]
+	cond, ok := c.RebaseTransactionApps[ruleApplication(application)]
 	return cond, ok
 }
 
-// IsDropHTTPStatus is the plugin HTTP status drop check: only here is the
-// application trimmed and
-// lowercased; status <= 0 or no rules never match.
+// IsDropHTTPStatus is the plugin HTTP status drop check; status <= 0 or no
+// rules never match.
 func (c Config) IsDropHTTPStatus(application string, status int32) bool {
 	if status <= 0 || len(c.DropHTTPStatusRules) == 0 {
 		return false
 	}
-	normalized := strings.ToLower(strings.TrimSpace(application))
+	name := ruleApplication(application)
 	for _, rule := range c.DropHTTPStatusRules {
-		if rule.matches(normalized, status) {
+		if rule.matches(name, status) {
 			return true
 		}
 	}
