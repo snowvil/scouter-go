@@ -259,6 +259,70 @@ func TestPulseAppFilterWarnings(t *testing.T) {
 	}
 }
 
+func TestPulseRebaseEntryWarnings(t *testing.T) {
+	const prefix = "WARNING: pulse: " + pulse.KeyRebaseTransactionApps + " entry "
+	const form = " is ignored: it is not application|delimiter|number: "
+	long := strings.Repeat("가", 64)
+	for _, c := range []struct {
+		value string
+		want  []string
+	}{
+		{"", nil},
+		{" , ,", nil},
+		{"app-a|/|3", nil},
+		{"app-a|/|3,, App-B|-|2 ,", nil},
+		{"|/|3", []string{`1 is ignored: its application name is blank: "|/|3"`}},
+		{"app-a|/|3,, \u00a0|/|3,app-b,|/|2", []string{
+			`3 is ignored: its application name is blank: "|/|3"`,
+			"4" + form + `"app-b"`,
+			`5 is ignored: its application name is blank: "|/|2"`,
+		}},
+		{"a|/,a|/|2|z,||", []string{"1" + form + `"a|/"`, "2" + form + `"a|/|2|z"`, "3" + form + `"||"`}},
+		{"a|/|n", []string{`1 is ignored: its last part is not a number: "a|/|n"`}},
+		{"a\nWARNING: b\r\u2028\x1b[0m", []string{"1" + form + `"a\nWARNING: b\r\u2028\x1b[0m"`}},
+		{long, []string{"1" + form + `"` + long + `"`}},
+		{long + "나", []string{"1" + form + `"` + long + `"...`}},
+	} {
+		conf, err := pulse.ParseJavaConfig(map[string]string{pulse.KeyRebaseTransactionApps: c.value})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := pulseRebaseEntryWarnings(conf.SkippedRebaseEntries)
+		if len(got) != len(c.want) {
+			t.Errorf("%q: %q", c.value, got)
+			continue
+		}
+		for i, want := range c.want {
+			if got[i] != prefix+want {
+				t.Errorf("%q: %q want %q", c.value, got[i], prefix+want)
+			}
+		}
+	}
+	conf, err := pulse.ParseJavaConfig(nil)
+	if err != nil || len(pulseRebaseEntryWarnings(conf.SkippedRebaseEntries)) != 0 {
+		t.Fatal(conf.SkippedRebaseEntries, err)
+	}
+}
+
+// The runtime logs the entries that make no rule once, when it opens.
+func TestRuntimePulseWarnsOfRebaseEntries(t *testing.T) {
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	defer log.SetOutput(os.Stderr)
+	r, err := Open(Config{Directory: t.TempDir(), Location: time.UTC, UDP: "127.0.0.1:0", TCP: "127.0.0.1:0", Username: "admin", Password: "admin", CounterXML: []byte("<Counters/>"),
+		Pulse: &PulseConfig{Values: map[string]string{pulse.KeyKafkaServers: "127.0.0.1:1", pulse.KeyRebaseTransactionApps: "app-a|/|3,|/|3,"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if out := logs.String(); strings.Count(out, "is ignored") != 1 ||
+		!strings.Contains(out, "WARNING: pulse: "+pulse.KeyRebaseTransactionApps+" entry 2 is ignored: its application name is blank") {
+		t.Fatal(out)
+	}
+}
+
 // java.util.Properties semantics: a bare key line is an empty value.
 func TestReadPulsePropertiesBareKey(t *testing.T) {
 	values, unknown, err := ReadPulseProperties(strings.NewReader("ext_plugin_pulse_enable\n"))

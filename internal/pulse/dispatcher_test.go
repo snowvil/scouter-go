@@ -254,6 +254,7 @@ func TestDispatcherRuleCase(t *testing.T) {
 		{name: "blank-exclude-set", conf: "exclude_applications=order-api", application: "\u0009", transaction: "/a<GET>", status: 200, skipped: FilterExtractFail},
 		{name: "blank-unicode", application: "\u00a0\u3000", transaction: "/a<GET>", status: 200, skipped: FilterExtractFail},
 		{name: "empty-name", application: "", transaction: "/a<GET>", status: 200, skipped: FilterExtractFail},
+		{name: "cut-without-application", conf: "rebase_transaction_applications=|/|3,|/|4", application: "shop", transaction: "/v1/orders/17<GET>", status: 200, sent: "/v1/orders/17<GET>"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

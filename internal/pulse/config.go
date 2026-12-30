@@ -64,6 +64,13 @@ type RebaseCondition struct {
 	Index     int32
 }
 
+// SkippedEntry is an entry of a comma-separated setting that makes no rule.
+type SkippedEntry struct {
+	Position int // from 1, blank entries included
+	Entry    string
+	Reason   string
+}
+
 // HTTPStatusDropRule is the plugin HTTP status drop rule:
 // Application is "*" or a trimmed lowercase name; either Exact or Class is set.
 type HTTPStatusDropRule struct {
@@ -108,6 +115,7 @@ type Config struct {
 	ExcludeTransactionExts  map[string]struct{}
 	ExcludeApplications     map[string]struct{}
 	RebaseTransactionApps   map[string]RebaseCondition
+	SkippedRebaseEntries    []SkippedEntry
 	RebaseTransactionGlobal []string
 	EnableSpringURIFilter   bool
 	NonSpringBasedApps      map[string]struct{}
@@ -184,32 +192,41 @@ func splitTrim(value string) []string {
 	return out
 }
 
-func parseRebaseEntries(entries []string) (map[string]RebaseCondition, error) {
+// parseRebaseEntries returns the rules and the entries that make none. A blank
+// entry (an empty setting, a trailing comma) is in neither.
+func parseRebaseEntries(entries []string) (map[string]RebaseCondition, []SkippedEntry, error) {
 	out := make(map[string]RebaseCondition)
-	for _, entry := range entries {
-		if !strings.Contains(entry, "|") {
+	var skipped []SkippedEntry
+	for i, entry := range entries {
+		if entry == "" {
 			continue
+		}
+		skip := func(reason string) {
+			skipped = append(skipped, SkippedEntry{Position: i + 1, Entry: entry, Reason: reason})
 		}
 		parts := javaSplit(entry, "|")
 		if len(parts) != 3 {
+			skip("it is not application|delimiter|number")
 			continue
 		}
 		index, err := strconv.ParseInt(strings.TrimSpace(parts[2]), 10, 32)
 		if err != nil {
+			skip("its last part is not a number")
 			continue
 		}
 		name := ruleApplication(parts[0])
 		if name == "" {
+			skip("its application name is blank")
 			continue
 		}
 		if _, dup := out[name]; dup {
 			// Collectors.toMap throws IllegalStateException on duplicate keys,
 			// which fails the Java static initializer; surface it explicitly.
-			return nil, fmt.Errorf("%w: duplicate rebase application %q", ErrConfig, name)
+			return nil, nil, fmt.Errorf("%w: duplicate rebase application %q", ErrConfig, name)
 		}
 		out[name] = RebaseCondition{Delimiter: strings.TrimSpace(parts[1]), Index: int32(index)}
 	}
-	return out, nil
+	return out, skipped, nil
 }
 
 func parseHTTPStatusRules(value string) []HTTPStatusDropRule {
@@ -285,9 +302,9 @@ func ParseJavaConfig(values map[string]string) (Config, error) {
 	}
 	var err error
 	if v, ok := values[KeyRebaseTransactionApps]; ok {
-		cfg.RebaseTransactionApps, err = parseRebaseEntries(splitTrim(v))
+		cfg.RebaseTransactionApps, cfg.SkippedRebaseEntries, err = parseRebaseEntries(splitTrim(v))
 	} else {
-		cfg.RebaseTransactionApps, err = parseRebaseEntries(defaultRebaseTransactionApps)
+		cfg.RebaseTransactionApps, cfg.SkippedRebaseEntries, err = parseRebaseEntries(defaultRebaseTransactionApps)
 	}
 	if err != nil {
 		return Config{}, err
