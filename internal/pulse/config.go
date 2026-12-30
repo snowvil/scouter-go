@@ -89,10 +89,11 @@ func (r HTTPStatusDropRule) String() string {
 	return r.Application + "|" + strconv.Itoa(int(*r.Class)) + "xx"
 }
 
-// Config holds the parsed plugin settings. Set values are already
-// trimmed and lowercased as the Java static initializer does; extracted
-// application names are compared without normalization except for HTTP status
-// rules.
+// Config holds the parsed plugin settings. Application names and extensions are
+// already trimmed and lowercased. The application rules lowercase the extracted
+// name for the lookup only, so the name that is sent keeps its case. The original
+// looks it up as received (except for HTTP status rules), which never matches a
+// name with a capital letter; the difference is intended (CONTRACT.md).
 type Config struct {
 	KafkaServers            string
 	XLogMetaTopic           string
@@ -157,10 +158,19 @@ func javaBool(values map[string]string, key string, fallback bool) bool {
 // splitTrimLower is Arrays.stream(value.split(",")).map(trim).map(toLowerCase).
 // Java String.split drops trailing empty elements; an empty input yields [""].
 func splitTrimLower(value string) []string {
-	parts := javaSplit(value, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		out = append(out, strings.ToLower(strings.TrimSpace(p)))
+	out := splitTrim(value)
+	for i, v := range out {
+		out[i] = strings.ToLower(v)
+	}
+	return out
+}
+
+// splitTrim is splitTrimLower with the case as written, for texts that are
+// looked for in transaction names.
+func splitTrim(value string) []string {
+	out := javaSplit(value, ",")
+	for i, v := range out {
+		out[i] = strings.TrimSpace(v)
 	}
 	return out
 }
@@ -179,7 +189,7 @@ func parseRebaseEntries(entries []string) (map[string]RebaseCondition, error) {
 		if err != nil {
 			continue
 		}
-		name := strings.TrimSpace(parts[0])
+		name := strings.ToLower(strings.TrimSpace(parts[0]))
 		if _, dup := out[name]; dup {
 			// Collectors.toMap throws IllegalStateException on duplicate keys,
 			// which fails the Java static initializer; surface it explicitly.
@@ -263,7 +273,7 @@ func ParseJavaConfig(values map[string]string) (Config, error) {
 	}
 	var err error
 	if v, ok := values[KeyRebaseTransactionApps]; ok {
-		cfg.RebaseTransactionApps, err = parseRebaseEntries(splitTrimLower(v))
+		cfg.RebaseTransactionApps, err = parseRebaseEntries(splitTrim(v))
 	} else {
 		cfg.RebaseTransactionApps, err = parseRebaseEntries(defaultRebaseTransactionApps)
 	}
@@ -271,7 +281,7 @@ func ParseJavaConfig(values map[string]string) (Config, error) {
 		return Config{}, err
 	}
 	if v, ok := values[KeyRebaseTransactionGlobal]; ok {
-		cfg.RebaseTransactionGlobal = uniqueStrings(splitTrimLower(v))
+		cfg.RebaseTransactionGlobal = uniqueStrings(splitTrim(v))
 	} else {
 		cfg.RebaseTransactionGlobal = uniqueStrings(defaultRebaseTransactionGlobal)
 	}
@@ -323,31 +333,31 @@ func (c Config) IsExcludeTransaction(transaction *string) bool {
 	return excluded
 }
 
-// IsExcludeApplication is the plugin application exclusion; the
-// application is compared as extracted.
+// IsExcludeApplication is the plugin application exclusion, ignoring case.
 func (c Config) IsExcludeApplication(application string) bool {
-	_, excluded := c.ExcludeApplications[application]
+	_, excluded := c.ExcludeApplications[strings.ToLower(application)]
 	return excluded
 }
 
-// IsSpringBasedApplication is the plugin Spring-based application check.
+// IsSpringBasedApplication is the plugin Spring-based application check,
+// ignoring case.
 func (c Config) IsSpringBasedApplication(application string) bool {
 	if !c.EnableSpringURIFilter {
 		return false
 	}
-	_, nonSpring := c.NonSpringBasedApps[application]
+	_, nonSpring := c.NonSpringBasedApps[strings.ToLower(application)]
 	return !nonSpring
 }
 
-// RebaseConditionFor returns the rebase condition for an application.
+// RebaseConditionFor returns the rebase condition for an application, ignoring
+// case.
 func (c Config) RebaseConditionFor(application string) (RebaseCondition, bool) {
-	cond, ok := c.RebaseTransactionApps[application]
+	cond, ok := c.RebaseTransactionApps[strings.ToLower(application)]
 	return cond, ok
 }
 
 // IsDropHTTPStatus is the plugin HTTP status drop check: only here is the
-// application trimmed and
-// lowercased; status <= 0 or no rules never match.
+// application also trimmed; status <= 0 or no rules never match.
 func (c Config) IsDropHTTPStatus(application string, status int32) bool {
 	if status <= 0 || len(c.DropHTTPStatusRules) == 0 {
 		return false

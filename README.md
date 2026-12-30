@@ -18,7 +18,7 @@ Scouter Server(Java/Scala)를 단일 Go 실행 파일로 대체하는 프로젝�
 - **저장**: Java 파일 DB와 같은 형식(XLog·profile·counter·text·object·summary·alert·KV·visitor·tag, GZipStore 압축 포함). Java가 쓴 DB를 Go가 읽고 Go가 쓴 DB를 Java가 읽는 양방향 검증을 했습니다([저장 계약](docs/compatibility/storage-contract.md)).
 - **조회**: 계정 파일 모드에서 원본 Client handler 229개 전체를 등록합니다(READ 184, 상태 변경·관리 45). 단일 계정 모드에서는 계정 파일 관리 명령을 등록하지 않습니다. JVM에 의존하는 READ 5개는 JVM 실행 대신 정적 descriptor·load message·goroutine 정보로 답합니다([관리 명령](docs/compatibility/management-commands.md)).
 - **부가 기능**: 계정 파일·LDAP 로그인, `scouter.conf` 3초 리로드, HTTP servlet(`/counter`·`/register`·`/telegraf`)과 Telegraf 수집, scouter.webapp REST API(`/scouter/*`), GeoIP, Kubernetes pod 순번, CPU 초과 자동 thread dump, SqlTables, Java 형식 server/request log, `-console` 콘솔, `<pid>.scouter` 종료 파일.
-- **Pulse**: 원본 plugin의 topic·key·header·JSON·filter 계약(Java golden 124/124), 표준 라이브러리 Kafka producer(lz4 기본). Kafka 연결의 TLS와 SCRAM-SHA-512 인증은 선택 기능이며 기본은 꺼져 있습니다([사용법](docs/compatibility/runtime.md#pulse-kafka-tls와-scram)). 애플리케이션 이름 필터 3종의 기본값만 원본과 다릅니다(아래 [운영 동작 차이](#운영-동작-차이)). 계약은 [Pulse 계약](docs/compatibility/pulse-contract.md)에 있습니다.
+- **Pulse**: 원본 plugin의 topic·key·header·JSON·filter 계약(Java golden 124건 중 122건 일치, 2건은 의도한 대소문자 차이), 표준 라이브러리 Kafka producer(lz4 기본). Kafka 연결의 TLS와 SCRAM-SHA-512 인증은 선택 기능이며 기본은 꺼져 있습니다([사용법](docs/compatibility/runtime.md#pulse-kafka-tls와-scram)). 애플리케이션 이름 필터 3종의 기본값만 원본과 다릅니다(아래 [운영 동작 차이](#운영-동작-차이)). 계약은 [Pulse 계약](docs/compatibility/pulse-contract.md)에 있습니다.
 - **이관 도구**: `scouter-db`의 inspect·migrate(증분 `--precopy`/`--finish` 포함)·verify·rollback([이관 계약](docs/compatibility/migration.md)).
 - **운영 안전장치**: 연결·queue·cache·Client 응답·Agent relay·HTTP 요청에 상한과 포화 계수, `/health` JSON, 주기 stats 줄, 종료 상한(`--shutdown-timeout`), crash 뒤 checkpoint 복구. 상한이 없는 곳(Pulse worker 변환 메모리, store close 시간 등)은 [runtime 계약](docs/compatibility/runtime.md)과 각 `CONTRACT.md`에 적었습니다.
 
@@ -57,6 +57,7 @@ Scouter Server(Java/Scala)를 단일 Go 실행 파일로 대체하는 프로젝�
 | retention | `mgr_purge_enabled` 키가 없으면 on | 키나 `--purge`가 없으면 **off**(기동 시 WARNING). 원본처럼 지우려면 `mgr_purge_enabled=true`를 명시합니다 |
 | listener 주소 | 키가 없으면 `0.0.0.0` | flag 기본 `127.0.0.1:6100`. conf에 `net_*_listen_port`만 있고 `_ip`가 없으면 `127.0.0.1`을 유지합니다. `scripts/scouter-go.sh`는 `0.0.0.0:6100`을 flag로 넘깁니다(아래 [Linux 서버 배포](#linux-서버-배포)) |
 | Pulse 애플리케이션 이름 필터 3종(키는 표 아래) | 키가 없으면 plugin의 배포 고유 기본값 | 키가 없으면 빈 값(제외·rebase 없음)이고 키마다 기동 WARNING(non-Spring 키는 Spring URI filter가 켜졌을 때만). 운영 Java conf에 키가 없으면 plugin 기본값을 비공개 conf로 옮깁니다 |
+| Pulse 규칙의 대소문자 | 대문자가 든 application에는 이름 필터 3종이 걸리지 않음 | 대소문자를 가리지 않고 걸립니다. 보내는 이름은 그대로입니다. 전환 전에 설정을 확인합니다([runbook](docs/operations/cutover-runbook.md)) |
 | JVM plugin·script | `.alert` 규칙, `.plug`, plugin JAR, 확장 handler chain 실행 | 실행하지 않습니다(아래 [명시적 미지원](#명시적-미지원)) |
 | 연결·메모리 상한 | Agent·Client 연결 수, Client 응답·relay 메모리, HTTP 동시 요청에 상한 없음 | 상한이 있고 넘으면 사유별 로그와 `/health` 계수를 남깁니다. TCP 상한에 걸린 Agent는 1초 뒤 재접속하며 애플리케이션 thread에는 영향이 없습니다. HTTP는 3초 대기 뒤 `503`+`Retry-After`([sizing](docs/operations/sizing.md)) |
 | Client 응답 예산 초과 | 메모리가 허락하는 만큼 응답 | 64KiB 이상 item의 전역 예산을 넘으면 그 명령만 실패합니다. Java Client에는 결과가 비거나 잘려 보입니다 |
