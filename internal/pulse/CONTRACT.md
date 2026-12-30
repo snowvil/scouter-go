@@ -90,7 +90,8 @@ golden으로 확정된 사실: Trace JSON key 순서는 `traceId … ignoreGloba
 | 공백뿐인 application 이름 | 빈 문자열만 추출 실패로 보고, 공백뿐인 이름은 그대로 보낸다 | 이름이 없는 것으로 보아 설정과 상관없이 보내지 않고 `application-extract` 단계 filtered로 센다(XLog와 profile 모두) | 어느 application인지 알 수 없다 |
 | application 규칙의 대소문자와 앞뒤 공백 | 설정 값만 trim·소문자로 바꾸고 추출한 이름은 그대로 견준다(HTTP status 규칙만 양쪽 모두). 대문자나 앞뒤 공백이 든 application에는 exclude·non-Spring·rebase가 걸리지 않는다 | 네 규칙 모두 양쪽을 trim·소문자로 바꿔 견준다(`ruleApplication`). 대소문자나 앞뒤 공백만 다른 application은 함께 걸린다. 설정의 빈 항목(`key=` 등)은 이름이 아니므로 버린다. 보내는 이름(header)과 partition은 받은 그대로다 | 원본 결함. non-Spring이 걸리지 않으면 `/`로 시작하는 요청이 모두 빠진다 |
 | rebase 구분자와 global filter 문자열의 대소문자 | 소문자로 바꾼 뒤 transaction 이름에서 찾는다. `$$Proxy`처럼 적으면 찾지 못한다 | 적은 그대로 찾는다(대소문자 구분) | 위와 같은 결함. 대문자로 적어 소문자 이름에 걸리던 설정은 소문자로 고쳐 적어야 한다 |
-| 버리는 rebase 항목 | 형식이 틀린 항목을 알리지 않고 건너뛴다 | 형식이 틀리거나 application 이름이 빈 항목마다 기동 시 `WARNING: pulse: <key> entry <n> is ignored: …`(`internal/server/pulse.go` `pulseRebaseEntryWarnings`). 항목 전체가 빈 것(`key=`, 끝의 쉼표)은 알리지 않는다 | 규칙이 빠진 것을 알 수 있게 함 |
+| 구분자가 빈 rebase 항목(`app\| \|2`, `app\|\|2`) | 숫자가 2 이상이면 그 application의 transaction 이름을 모두 빈 문자열로 만든다 | 아래처럼 알리고 그 항목만 무시한다. 이름은 그대로 보낸다 | 이름을 지우는 설정은 실수로 본다 |
+| 버리는 rebase 항목 | 형식이 틀린 항목을 알리지 않고 건너뛴다 | 형식이 틀리거나 application 이름이나 구분자가 빈 항목마다 기동 시 `WARNING: pulse: <key> entry <n> is ignored: <이유>`(`internal/server/pulse.go` `pulseRebaseEntryWarnings`). 항목의 내용은 적지 않는다: 설정 끝에 남은 `\`가 다음 줄(비밀번호일 수 있다)을 항목에 잇는다. 항목 전체가 빈 것(`key=`, 끝의 쉼표)은 알리지 않는다 | 규칙이 빠진 것을 알 수 있게 함 |
 | rebase 설정 key 중복 | `Collectors.toMap` 예외로 static init 실패(plugin 전체 불능) | `ParseJavaConfig` 오류 | 명시적 실패 |
 | SPAN endpoint OBJECT 조회 | event 날짜로 조회해 plugin 내부 span 모델의 endpoint 서비스 이름만 설정(직렬화 안 됨) | 조회 생략 | 출력 영향 없음. storage 오류 경로만 달라짐 |
 | `XLogProfilePack.elapsed` | wire에 없고 서버도 설정 안 함(항상 0); oracle은 메모리에서 17 설정 | `ConvertProfile(..., elapsed, ...)` 인자, worker는 0 | golden 대조용 통로 |

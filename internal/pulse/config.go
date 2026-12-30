@@ -64,10 +64,11 @@ type RebaseCondition struct {
 	Index     int32
 }
 
-// SkippedEntry is an entry of a comma-separated setting that makes no rule.
+// SkippedEntry is an entry of a comma-separated setting that makes no rule. It
+// does not hold the text of the entry: a "\" left at the end of the setting
+// joins the next line of the file to it, which can be a password.
 type SkippedEntry struct {
 	Position int // from 1, blank entries included
-	Entry    string
 	Reason   string
 }
 
@@ -202,7 +203,7 @@ func parseRebaseEntries(entries []string) (map[string]RebaseCondition, []Skipped
 			continue
 		}
 		skip := func(reason string) {
-			skipped = append(skipped, SkippedEntry{Position: i + 1, Entry: entry, Reason: reason})
+			skipped = append(skipped, SkippedEntry{Position: i + 1, Reason: reason})
 		}
 		parts := javaSplit(entry, "|")
 		if len(parts) != 3 {
@@ -219,12 +220,19 @@ func parseRebaseEntries(entries []string) (map[string]RebaseCondition, []Skipped
 			skip("its application name is blank")
 			continue
 		}
+		delimiter := strings.TrimSpace(parts[1])
+		if delimiter == "" {
+			// It is found at the start of every name, so the original empties
+			// every transaction name of the application.
+			skip("its delimiter is blank")
+			continue
+		}
 		if _, dup := out[name]; dup {
 			// Collectors.toMap throws IllegalStateException on duplicate keys,
 			// which fails the Java static initializer; surface it explicitly.
 			return nil, nil, fmt.Errorf("%w: duplicate rebase application %q", ErrConfig, name)
 		}
-		out[name] = RebaseCondition{Delimiter: strings.TrimSpace(parts[1]), Index: int32(index)}
+		out[name] = RebaseCondition{Delimiter: delimiter, Index: int32(index)}
 	}
 	return out, skipped, nil
 }

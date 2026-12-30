@@ -237,17 +237,12 @@ func pulseAppFilterWarnings(values map[string]string, springFilter bool) []strin
 }
 
 // pulseRebaseEntryWarnings names each rebase entry that makes no rule; the
-// original skips a malformed one silently. The entry is cut and quoted, so that
-// a setting can neither flood nor break the log.
+// original skips a malformed one silently. The text of the setting must not
+// reach the log (pulse.SkippedEntry).
 func pulseRebaseEntryWarnings(skipped []pulse.SkippedEntry) []string {
-	const maxRunes = 64
 	var out []string
 	for _, s := range skipped {
-		entry, more := []rune(s.Entry), ""
-		if len(entry) > maxRunes {
-			entry, more = entry[:maxRunes], "..."
-		}
-		out = append(out, fmt.Sprintf("WARNING: pulse: %s entry %d is ignored: %s: %q%s", pulse.KeyRebaseTransactionApps, s.Position, s.Reason, string(entry), more))
+		out = append(out, fmt.Sprintf("WARNING: pulse: %s entry %d is ignored: %s", pulse.KeyRebaseTransactionApps, s.Position, s.Reason))
 	}
 	return out
 }

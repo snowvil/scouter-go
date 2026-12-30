@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/snowvil/scouter-go/internal/config"
 	"github.com/snowvil/scouter-go/internal/protocol"
 	"github.com/snowvil/scouter-go/internal/pulse"
 	"github.com/snowvil/scouter-go/internal/pulse/kafka"
@@ -260,9 +261,12 @@ func TestPulseAppFilterWarnings(t *testing.T) {
 }
 
 func TestPulseRebaseEntryWarnings(t *testing.T) {
-	const prefix = "WARNING: pulse: " + pulse.KeyRebaseTransactionApps + " entry "
-	const form = " is ignored: it is not application|delimiter|number: "
-	long := strings.Repeat("가", 64)
+	const (
+		form      = " is ignored: it is not application|delimiter|number"
+		number    = " is ignored: its last part is not a number"
+		name      = " is ignored: its application name is blank"
+		delimiter = " is ignored: its delimiter is blank"
+	)
 	for _, c := range []struct {
 		value string
 		want  []string
@@ -271,17 +275,11 @@ func TestPulseRebaseEntryWarnings(t *testing.T) {
 		{" , ,", nil},
 		{"app-a|/|3", nil},
 		{"app-a|/|3,, App-B|-|2 ,", nil},
-		{"|/|3", []string{`1 is ignored: its application name is blank: "|/|3"`}},
-		{"app-a|/|3,, \u00a0|/|3,app-b,|/|2", []string{
-			`3 is ignored: its application name is blank: "|/|3"`,
-			"4" + form + `"app-b"`,
-			`5 is ignored: its application name is blank: "|/|2"`,
-		}},
-		{"a|/,a|/|2|z,||", []string{"1" + form + `"a|/"`, "2" + form + `"a|/|2|z"`, "3" + form + `"||"`}},
-		{"a|/|n", []string{`1 is ignored: its last part is not a number: "a|/|n"`}},
-		{"a\nWARNING: b\r\u2028\x1b[0m", []string{"1" + form + `"a\nWARNING: b\r\u2028\x1b[0m"`}},
-		{long, []string{"1" + form + `"` + long + `"`}},
-		{long + "나", []string{"1" + form + `"` + long + `"...`}},
+		{"|/|3", []string{"1" + name}},
+		{"app-a|/|3,, \u00a0|/|3,app-b,|/|2", []string{"3" + name, "4" + form, "5" + name}},
+		{"a|/,a|/|2|z,||", []string{"1" + form, "2" + form, "3" + form}},
+		{"a|/|n", []string{"1" + number}},
+		{"app-a| |2,app-b||2,app-c|\u00a0|1", []string{"1" + delimiter, "2" + delimiter, "3" + delimiter}},
 	} {
 		conf, err := pulse.ParseJavaConfig(map[string]string{pulse.KeyRebaseTransactionApps: c.value})
 		if err != nil {
@@ -293,8 +291,8 @@ func TestPulseRebaseEntryWarnings(t *testing.T) {
 			continue
 		}
 		for i, want := range c.want {
-			if got[i] != prefix+want {
-				t.Errorf("%q: %q want %q", c.value, got[i], prefix+want)
+			if want = "WARNING: pulse: " + pulse.KeyRebaseTransactionApps + " entry " + want; got[i] != want {
+				t.Errorf("%q: %q want %q", c.value, got[i], want)
 			}
 		}
 	}
@@ -304,22 +302,49 @@ func TestPulseRebaseEntryWarnings(t *testing.T) {
 	}
 }
 
-// The runtime logs the entries that make no rule once, when it opens.
-func TestRuntimePulseWarnsOfRebaseEntries(t *testing.T) {
-	var logs bytes.Buffer
-	log.SetOutput(&logs)
-	defer log.SetOutput(os.Stderr)
-	r, err := Open(Config{Directory: t.TempDir(), Location: time.UTC, UDP: "127.0.0.1:0", TCP: "127.0.0.1:0", Username: "admin", Password: "admin", CounterXML: []byte("<Counters/>"),
-		Pulse: &PulseConfig{Values: map[string]string{pulse.KeyKafkaServers: "127.0.0.1:1", pulse.KeyRebaseTransactionApps: "app-a|/|3,|/|3,"}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := r.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if out := logs.String(); strings.Count(out, "is ignored") != 1 ||
-		!strings.Contains(out, "WARNING: pulse: "+pulse.KeyRebaseTransactionApps+" entry 2 is ignored: its application name is blank") {
-		t.Fatal(out)
+// A "\" left at the end of the rebase setting joins the next line of
+// scouter.conf to its last entry. The runtime warns of that entry once, when it
+// opens, without its text: the line can hold a password.
+func TestRuntimePulseRebaseWarningHidesSetting(t *testing.T) {
+	const secret = "synthetic-secret"
+	for _, c := range []struct{ name, rebase, password, want string }{
+		{"own entry", "app-a|/|3,", secret, "entry 2 is ignored: it is not application|delimiter|number"},
+		{"joined to the number", "app-a|/|3", secret, "entry 1 is ignored: its last part is not a number"},
+		{"password with separators", "app-a|/|3,", secret + "| |2", "entry 2 is ignored: its delimiter is blank"},
+		{"password with a comma", "app-a|/|3,", "x," + secret, "entry 3 is ignored: it is not application|delimiter|number"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			log.SetOutput(&logs)
+			defer log.SetOutput(os.Stderr)
+			path := filepath.Join(t.TempDir(), "scouter.conf")
+			text := pulse.KeyKafkaServers + "=127.0.0.1:1\n" + pulse.KeyRebaseTransactionApps + "=" + c.rebase + "\\\nsynthetic_password=" + c.password + "\n"
+			if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+				t.Fatal(err)
+			}
+			store, err := config.Open(path, config.Options{RestartKeys: pulse.JavaKeys()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			values := store.Current().Values(pulse.JavaKeys())
+			if !strings.Contains(values[pulse.KeyRebaseTransactionApps], secret) {
+				t.Fatalf("the next line was not joined: %q", values)
+			}
+			r, err := Open(Config{Directory: t.TempDir(), Location: time.UTC, UDP: "127.0.0.1:0", TCP: "127.0.0.1:0", Username: "admin", Password: "admin", CounterXML: []byte("<Counters/>"), Pulse: &PulseConfig{Values: values}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
+			out := logs.String()
+			if strings.Count(out, "WARNING: pulse: "+pulse.KeyRebaseTransactionApps+" "+c.want+"\n") != 1 {
+				t.Errorf("no warning %q:\n%s", c.want, out)
+			}
+			if strings.Contains(out, secret) || strings.Contains(out, "synthetic_password") {
+				t.Errorf("the setting reached the log:\n%s", out)
+			}
+		})
 	}
 }
 
