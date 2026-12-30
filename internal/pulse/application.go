@@ -20,13 +20,14 @@ func javaSplit(s, sep string) []string {
 // ExtractApplication is the application-name extraction of the plugin XLog
 // and profile converters: the OBJECT dictionary
 // string is split on "/", element 2 is split on "@" and its first element is the
-// application. No trim or lowercase is applied.
+// application. No trim or lowercase is applied to the result.
 //
 // ok is false when the Java code would fail: split length <= 1 returns "" (which
 // the dispatcher treats as an extraction failure), and a missing element
 // 2 or an "@"-only element throws ArrayIndexOutOfBoundsException, which fails the
 // Java task. A dictionary miss (Java null) also fails the task with a
 // NullPointerException. All of these are unified as "extraction failure" here.
+// A name of blanks only is no name either; the original sends it.
 func ExtractApplication(objName string, found bool) (application string, ok bool) {
 	if !found {
 		return "", false
@@ -42,7 +43,7 @@ func ExtractApplication(objName string, found bool) (application string, ok bool
 	if len(info2) == 0 {
 		return "", false
 	}
-	if info2[0] == "" {
+	if strings.TrimSpace(info2[0]) == "" {
 		return "", false
 	}
 	return info2[0], true

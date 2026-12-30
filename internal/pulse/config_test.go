@@ -92,9 +92,9 @@ func TestParseJavaConfigNormalization(t *testing.T) {
 	if _, err := ParseJavaConfig(map[string]string{KeyRebaseTransactionApps: "a|/|2,A|/|3"}); !errors.Is(err, ErrConfig) {
 		t.Fatal("duplicate rebase key accepted (Collectors.toMap would throw)", err)
 	}
-	empty, err := ParseJavaConfig(map[string]string{KeyExcludeApplications: ""})
-	if err != nil || !reflect.DeepEqual(empty.ExcludeApplications, toSet([]string{""})) {
-		t.Fatal("present-but-empty value must parse as Java \"\".split(\",\")", empty.ExcludeApplications, err)
+	empty, err := ParseJavaConfig(map[string]string{KeyExcludeApplications: "", KeyNonSpringBasedApplications: " ,", KeyRebaseTransactionApps: "|/|3"})
+	if err != nil || len(empty.ExcludeApplications) != 0 || len(empty.NonSpringBasedApps) != 0 || len(empty.RebaseTransactionApps) != 0 {
+		t.Fatal("a blank entry must name no application", empty, err)
 	}
 }
 
@@ -132,7 +132,7 @@ func TestFilters(t *testing.T) {
 			t.Errorf("springURIFiltered(%q)=%v want %v", in, got, want)
 		}
 	}
-	// HTTP status drop: application also trimmed only here; status<=0 never drops.
+	// HTTP status drop: status<=0 never drops.
 	cases := []struct {
 		app    string
 		status int32
@@ -197,7 +197,8 @@ func TestRebaseAndGlobalFilter(t *testing.T) {
 	}
 }
 
-// The application name is compared without case by every application rule. The
+// The application name is compared without case and surrounding blanks by every
+// application rule. The
 // letters whose lower case depends on the language or on the neighbours follow
 // the one-character mapping: U+0130 becomes "i" and U+03A3 always U+03C3.
 func TestApplicationRulesIgnoreCase(t *testing.T) {
@@ -212,7 +213,10 @@ func TestApplicationRulesIgnoreCase(t *testing.T) {
 		{" Order-API ", "oRdEr-ApI", true},
 		{"order-api", "order-api2", false},
 		{"order-api", "Order_API", false},
-		{"order-api", " order-api", false}, // the received name is not trimmed
+		{"order-api", " order-api", true},
+		{"order-api", "Order-API\t ", true},
+		{"order-api", "order -api", false}, // only the ends are trimmed
+		{"", " ", false},                   // an empty setting names no application
 		{"", "order-api", false},
 		{"", "Order-API", false},
 		{"주문-API", "주문-api", true},
@@ -245,6 +249,10 @@ func TestApplicationRulesIgnoreCase(t *testing.T) {
 		}
 		if _, got := cfg.RebaseConditionFor(c.application); got != c.want {
 			t.Errorf("rebase %+q for %+q = %v", c.configured, c.application, got)
+		}
+		cfg.DropHTTPStatusRules = parseHTTPStatusRules(c.configured + "|404")
+		if got := cfg.IsDropHTTPStatus(c.application, 404); got != c.want {
+			t.Errorf("HTTP status %+q for %+q = %v", c.configured, c.application, got)
 		}
 	}
 }

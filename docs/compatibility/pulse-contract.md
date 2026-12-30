@@ -36,7 +36,7 @@ Go에서 비동기 작업에 넘기는 pack/slice는 소유권을 확보한다. 
 | Header 순서/값 | `apm_type=SCOUTER`, `xlog_serializer_version=V1`, `xlog_application=<application>`; 모두 UTF-8 bytes |
 | Timestamp | explicit timestamp를 지정하지 않는 `ProducerRecord(topic, partition, key, payload)` |
 
-application은 event 날짜의 OBJECT dictionary 문자열을 `/`로 split한 세 번째 요소에서 `@` 앞부분을 취한다. 추출 후 lowercase/trim을 적용하지 않는다. Kafka partition hash는 **Java String.hashCode**이며 UTF-16 code unit, int32 overflow, 음수 floorMod를 보존한다. Go의 rune hash, CRC32, Kafka 기본 partitioner로 대체하지 않는다.
+application은 event 날짜의 OBJECT dictionary 문자열을 `/`로 split한 세 번째 요소에서 `@` 앞부분을 취한다. 추출한 이름에 lowercase/trim을 적용하지 않는다. 공백뿐인 이름은 원본이 보내지만 Go는 추출 실패로 보아 보내지 않는다(의도된 차이). Kafka partition hash는 **Java String.hashCode**이며 UTF-16 code unit, int32 overflow, 음수 floorMod를 보존한다. Go의 rune hash, CRC32, Kafka 기본 partitioner로 대체하지 않는다.
 
 Java `LongSerializer`의 big-endian 구현은 조사 시 cached Kafka 4.0.0 jar의 `javap -c`로 확인했다. jar bytecode 확인은 원본을 고정한 Java oracle fixture를 대신하지 않는다.
 
@@ -110,7 +110,7 @@ rebase는 delimiter의 n번째 위치 앞까지 남기며 n<2, 조건 null 또�
 
 **애플리케이션 이름 필터 기본값(의도된 차이):** 원본 plugin 기본값은 특정 배포의 서비스 이름이라 Go는 위 세 키를 빈 값으로 제공한다. 키가 없으면 제외·rebase 대상이 없고 모든 application을 Spring 기반으로 보아 URI filter를 적용한다. 운영은 세 키를 `scouter.conf`(또는 `--pulse-conf` 파일)에 명시한다. `--pulse-conf`를 쓰면 그 파일만 읽고 `scouter.conf`의 Pulse 키와 병합하지 않는다. Pulse가 켜졌는데 세 키 중 없는 키가 있으면 기동 시 키별 `WARNING: pulse: <key> is not set` 줄을 남긴다. `ext_plugin_pulse_non_spring_based_applications`는 Spring URI filter(`ext_plugin_pulse_enable_spring_uri_filter`, 기본 true)가 켜졌을 때만 의미가 있어 filter가 꺼져 있으면 경고하지 않는다. 의도적으로 비우려면 `key=`로 명시한다(결과는 키 생략과 같고 경고가 없다). 키가 있을 때의 파싱·매칭 의미는 아래 대소문자 차이를 빼면 원본과 같다. golden을 생성한 Java oracle은 plugin 기본값에 기대지 않도록 모든 profile에 중립 이름을 명시했다(`pulse-metadata.json`의 `profiles.*.conf`).
 
-**대소문자(의도된 차이):** 원본은 configured exclusion/rebase/non-Spring set만 trim/lowercase하고 extracted application은 그대로 견준다. HTTP status rule만 application을 trim/lowercase한다. 그래서 대문자가 든 application에는 앞의 세 규칙이 걸리지 않는다. Go는 세 규칙도 application을 lowercase해 견준다(trim은 하지 않는다). 보내는 application header와 partition은 받은 이름 그대로다. rebase delimiter와 global filter 문자열은 원본이 lowercase하지만 Go는 적은 그대로 transaction 이름에서 찾는다. 소문자로 적은 설정과 소문자 application의 결과는 원본과 같다.
+**대소문자(의도된 차이):** 원본은 configured exclusion/rebase/non-Spring set만 trim/lowercase하고 extracted application은 그대로 견준다. HTTP status rule만 application을 trim/lowercase한다. 그래서 대문자나 앞뒤 공백이 든 application에는 앞의 세 규칙이 걸리지 않는다. Go는 네 규칙 모두 application을 trim/lowercase해 견준다. 설정의 빈 항목은 이름이 아니므로 버린다. 보내는 application header와 partition은 받은 이름 그대로다. rebase delimiter와 global filter 문자열은 원본이 lowercase하지만 Go는 적은 그대로 transaction 이름에서 찾는다. 소문자로 적은 설정과 소문자 application의 결과는 원본과 같다.
 
 producer 설정은 `acks=0`, `retries=0`, `batch.size=128KiB`, `linger.ms=20`, `compression.type=lz4`, `buffer.memory=512MiB`, `max.in.flight.requests.per.connection=5`다. timeout을 T라 하면 request/max.block=T, delivery=T+100ms다.
 

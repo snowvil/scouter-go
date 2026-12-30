@@ -202,7 +202,7 @@ func TestDispatcherRecordsAndFilters(t *testing.T) {
 	}
 }
 
-// Rules find an application whatever its case, texts are looked for in a
+// Rules find an application whatever its case and surrounding blanks, texts are looked for in a
 // transaction name as written, and the application that is sent, with the
 // partition computed from it, stays as the Agent wrote it. conf leaves out the
 // common key prefix; settings that a case does not name keep their defaults.
@@ -234,6 +234,26 @@ func TestDispatcherRuleCase(t *testing.T) {
 		{name: "status-class-upper", conf: "drop_http_status_rules=*|5XX", application: "shop", transaction: "/a<GET>", status: 503, skipped: FilterHTTPStatus},
 		{name: "extension-written-upper", conf: "exclude_transaction_extensions=WOFF", application: "shop", transaction: "/a.woff", status: 200, skipped: FilterTransactionExtension},
 		{name: "extension-received-upper", conf: "exclude_transaction_extensions=woff", application: "shop", transaction: "/a.WOFF", status: 200, skipped: FilterTransactionExtension},
+		{name: "space-exclude", conf: "exclude_applications=order-api", application: "\u0020Order-API\u0020", transaction: "/a<GET>", status: 200, skipped: FilterApplication},
+		{name: "space-not-spring", conf: "non_spring_based_applications=order-api", application: "\u0020order-api", transaction: "/orders/17", status: 200, sent: "/orders/17"},
+		{name: "space-cut", conf: "rebase_transaction_applications=gateway|/|3", application: "gateway\u0020", transaction: "/v1/orders/17<GET>", status: 200, sent: "/v1/orders"},
+		{name: "space-status", conf: "drop_http_status_rules=order-api|404", application: "\u0020order-api\u0020", transaction: "/a<GET>", status: 404, skipped: FilterHTTPStatus},
+		{name: "space-tab", conf: "exclude_applications=order-api", application: "\u0009order-api", transaction: "/a<GET>", status: 200, skipped: FilterApplication},
+		{name: "space-unicode", conf: "exclude_applications=order-api", application: "\u00a0order-api\u3000", transaction: "/a<GET>", status: 200, skipped: FilterApplication},
+		{name: "space-next-line", conf: "exclude_applications=order-api", application: "order-api\u0085", transaction: "/a<GET>", status: 200, skipped: FilterApplication},
+		{name: "space-written-unicode", conf: "exclude_applications=\u00a0order-api", application: "order-api", transaction: "/a<GET>", status: 200, skipped: FilterApplication},
+		{name: "space-zero-width-is-not", conf: "exclude_applications=order-api", application: "\u200border-api", transaction: "/a<GET>", status: 200, sent: "/a<GET>"},
+		{name: "space-control-is-not", conf: "exclude_applications=order-api", application: "\u001corder-api", transaction: "/a<GET>", status: 200, sent: "/a<GET>"},
+		{name: "space-is-kept-when-sent", application: "\u0020Shop\u0020", transaction: "/a<GET>", status: 200, sent: "/a<GET>"},
+		{name: "dotted-i-written", conf: "exclude_applications=\u0130-api", application: "i-api", transaction: "/a<GET>", status: 200, skipped: FilterApplication},
+		{name: "dotted-i-received", conf: "exclude_applications=i-api", application: "\u0130-api", transaction: "/a<GET>", status: 200, skipped: FilterApplication},
+		{name: "sigma-each-letter", conf: "exclude_applications=\u03a3\u039f\u03a3", application: "\u03c3\u03bf\u03c3", transaction: "/a<GET>", status: 200, skipped: FilterApplication},
+		{name: "sigma-final-is-other", conf: "exclude_applications=\u03a3\u039f\u03a3", application: "\u03c3\u03bf\u03c2", transaction: "/a<GET>", status: 200, sent: "/a<GET>"},
+		{name: "blank-exclude-empty", conf: "exclude_applications=", application: "\u0020\u0020", transaction: "/a<GET>", status: 200, skipped: FilterExtractFail},
+		{name: "blank-exclude-not-set", application: "\u0020\u0020", transaction: "/a<GET>", status: 200, skipped: FilterExtractFail},
+		{name: "blank-exclude-set", conf: "exclude_applications=order-api", application: "\u0009", transaction: "/a<GET>", status: 200, skipped: FilterExtractFail},
+		{name: "blank-unicode", application: "\u00a0\u3000", transaction: "/a<GET>", status: 200, skipped: FilterExtractFail},
+		{name: "empty-name", application: "", transaction: "/a<GET>", status: 200, skipped: FilterExtractFail},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
